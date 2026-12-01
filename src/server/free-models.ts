@@ -83,6 +83,15 @@ export function refreshAutoFreeAlias(store: Store): number {
     const alias = existing.find(
       (a) => a.providerId === m.providerId && a.upstreamId === m.upstreamId,
     );
+    if (
+      alias &&
+      alias.metadata?.aliasOf === m.id &&
+      (alias.contextTokens ?? null) === (m.contextTokens ?? null) &&
+      JSON.stringify(alias.capabilities) === JSON.stringify(m.capabilities)
+    ) {
+      keep.add(alias.id);
+      continue;
+    }
     const row = store.upsertProviderResource({
       id: alias?.id,
       resourceId: AUTO_FREE_RESOURCE_ID,
@@ -142,9 +151,11 @@ export async function syncProviderModels(opts: {
   fetchImpl?: typeof fetch;
   perProviderKeys?: number;
   catalog?: Record<string, string[]>;
+  decryptSecret?: (encrypted: string) => string;
 }): Promise<ModelSyncSummary> {
   const { store, perProviderKeys = 3, catalog = CURATED_MODELS } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const decryptFn = opts.decryptSecret ?? decryptSecret;
   const summary: ModelSyncSummary = { mapped: 0, pruned: 0, skipped: [] };
 
   for (const p of store.listProviders()) {
@@ -153,7 +164,7 @@ export async function syncProviderModels(opts: {
     for (const c of store.listCredentials()) {
       if (c.providerId !== p.id || c.status !== "active") continue;
       try {
-        secrets.push(decryptSecret(c.secretEncrypted));
+        secrets.push(decryptFn(c.secretEncrypted));
       } catch {
         /* unreadable secret — try the next key */
       }

@@ -132,6 +132,17 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     if (body.tools !== undefined) upstreamBody.tools = body.tools;
     if (body.toolChoice !== undefined)
       upstreamBody.tool_choice = body.toolChoice;
+    if (body.parallelToolCalls !== undefined)
+      upstreamBody.parallel_tool_calls = body.parallelToolCalls;
+    if (body.responseFormat !== undefined)
+      upstreamBody.response_format = body.responseFormat;
+    if (body.frequencyPenalty !== undefined)
+      upstreamBody.frequency_penalty = body.frequencyPenalty;
+    if (body.presencePenalty !== undefined)
+      upstreamBody.presence_penalty = body.presencePenalty;
+    if (body.seed !== undefined) upstreamBody.seed = body.seed;
+    if (body.reasoningEffort !== undefined)
+      upstreamBody.reasoning_effort = body.reasoningEffort;
     if (body.user !== undefined) upstreamBody.user = body.user;
     // Never request streaming on the non-streaming path.
     upstreamBody.stream = false;
@@ -225,6 +236,17 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     if (body.tools !== undefined) upstreamBody.tools = body.tools;
     if (body.toolChoice !== undefined)
       upstreamBody.tool_choice = body.toolChoice;
+    if (body.parallelToolCalls !== undefined)
+      upstreamBody.parallel_tool_calls = body.parallelToolCalls;
+    if (body.responseFormat !== undefined)
+      upstreamBody.response_format = body.responseFormat;
+    if (body.frequencyPenalty !== undefined)
+      upstreamBody.frequency_penalty = body.frequencyPenalty;
+    if (body.presencePenalty !== undefined)
+      upstreamBody.presence_penalty = body.presencePenalty;
+    if (body.seed !== undefined) upstreamBody.seed = body.seed;
+    if (body.reasoningEffort !== undefined)
+      upstreamBody.reasoning_effort = body.reasoningEffort;
     if (body.user !== undefined) upstreamBody.user = body.user;
 
     let res: Response;

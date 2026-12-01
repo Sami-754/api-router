@@ -2,6 +2,17 @@
 .env
 .env.local
 .env.*.local
+.dev.vars
+.dev.vars.*
+worker/.dev.vars
+worker/.dev.vars.*
+!worker/.dev.vars.example
+keys.local.json
+*.keys.json
+
+# Cloudflare Wrangler
+.wrangler/
+worker/.wrangler/
 
 # Dependencies
 node_modules/
@@ -47,6 +58,9 @@ Thumbs.db
 
 # Local AI tool config
 .commandcode/
+.agents/
+opencode.json
+skills-lock.json
 
 # TypeScript cache
 *.tsbuildinfo

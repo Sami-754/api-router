@@ -147,31 +147,61 @@ const routingHintSchema = z.object({
   estimatedCost: z.number().nonnegative().optional().nullable(),
 });
 
-const chatMessageSchema = z.object({
-  role: z.string().min(1),
-  content: z
-    .union([z.string(), z.array(z.unknown())])
-    .nullable()
-    .optional(),
-  name: z.string().optional(),
-  tool_calls: z.array(z.unknown()).optional(),
-  tool_call_id: z.string().optional(),
-});
+const chatMessageSchema = z
+  .object({
+    role: z.string().min(1),
+    content: z
+      .union([z.string(), z.array(z.unknown())])
+      .nullable()
+      .optional(),
+    name: z.string().nullable().optional(),
+    tool_calls: z.array(z.unknown()).nullable().optional(),
+    tool_call_id: z.string().nullable().optional(),
+  })
+  .passthrough();
 
-export const chatCompletionsSchema = z.object({
-  model: z.string().min(1).max(512),
-  messages: z.array(chatMessageSchema).min(1).max(500),
-  temperature: z.number().min(0).max(2).optional(),
-  top_p: z.number().min(0).max(1).optional(),
-  max_tokens: z.number().int().positive().max(1_000_000).optional(),
-  max_completion_tokens: z.number().int().positive().max(1_000_000).optional(),
-  stream: z.boolean().optional(),
-  stop: z.union([z.string(), z.array(z.string())]).optional(),
-  tools: z.array(z.unknown()).optional(),
-  tool_choice: z.unknown().optional(),
-  user: z.string().max(256).optional(),
-  routing: routingHintSchema.optional(),
-});
+export const chatCompletionsSchema = z
+  .object({
+    model: z.string().min(1).max(512),
+    messages: z.array(chatMessageSchema).min(1).max(500),
+    temperature: z.number().min(0).max(2).nullable().optional(),
+    top_p: z.number().min(0).max(1).nullable().optional(),
+    max_tokens: z
+      .number()
+      .int()
+      .positive()
+      .max(1_000_000)
+      .nullable()
+      .optional(),
+    max_completion_tokens: z
+      .number()
+      .int()
+      .positive()
+      .max(1_000_000)
+      .nullable()
+      .optional(),
+    stream: z.boolean().nullable().optional(),
+    stream_options: z
+      .object({ include_usage: z.boolean().optional() })
+      .passthrough()
+      .nullable()
+      .optional(),
+    stop: z
+      .union([z.string(), z.array(z.string())])
+      .nullable()
+      .optional(),
+    tools: z.array(z.unknown()).nullable().optional(),
+    tool_choice: z.unknown().optional(),
+    parallel_tool_calls: z.boolean().nullable().optional(),
+    response_format: z.record(z.unknown()).nullable().optional(),
+    frequency_penalty: z.number().min(-2).max(2).nullable().optional(),
+    presence_penalty: z.number().min(-2).max(2).nullable().optional(),
+    seed: z.number().int().nullable().optional(),
+    reasoning_effort: z.string().max(64).nullable().optional(),
+    user: z.string().max(256).nullable().optional(),
+    routing: routingHintSchema.optional(),
+  })
+  .passthrough();
 
 export const searchRequestSchema = z.object({
   query: z.string().min(1).max(2000),

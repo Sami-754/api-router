@@ -8,7 +8,7 @@ import type {
 // Normalized LLM chat request (subset of OpenAI chat completions).
 export interface NormalizedChatMessage {
   role: string;
-  content: string | null;
+  content: string | unknown[] | null;
   name?: string;
   tool_calls?: unknown[];
   tool_call_id?: string;
@@ -23,6 +23,12 @@ export interface NormalizedChatRequest {
   stop?: string | string[];
   tools?: unknown[];
   toolChoice?: unknown;
+  parallelToolCalls?: boolean;
+  responseFormat?: Record<string, unknown>;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  seed?: number;
+  reasoningEffort?: string;
   user?: string;
   estimatedCostTokens?: number;
 }

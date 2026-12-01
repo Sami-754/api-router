@@ -118,24 +118,25 @@ export async function registerLlmRoutes(
       body: {
         requestId: req.id,
         messages: body.messages.map((m) => ({
-          role: m.role,
-          content:
-            m.content === null || m.content === undefined
-              ? null
-              : typeof m.content === "string"
-                ? m.content
-                : JSON.stringify(m.content),
+          role: m.role === "developer" ? "system" : m.role,
+          content: m.content ?? null,
           ...(m.name ? { name: m.name } : {}),
           ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
           ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
         })),
-        temperature: body.temperature,
-        topP: body.top_p,
+        temperature: body.temperature ?? undefined,
+        topP: body.top_p ?? undefined,
         maxTokens: body.max_tokens ?? body.max_completion_tokens ?? undefined,
-        stop: body.stop,
-        tools: body.tools,
-        toolChoice: body.tool_choice,
-        user: body.user,
+        stop: body.stop ?? undefined,
+        tools: body.tools ?? undefined,
+        toolChoice: body.tool_choice ?? undefined,
+        parallelToolCalls: body.parallel_tool_calls ?? undefined,
+        responseFormat: body.response_format ?? undefined,
+        frequencyPenalty: body.frequency_penalty ?? undefined,
+        presencePenalty: body.presence_penalty ?? undefined,
+        seed: body.seed ?? undefined,
+        reasoningEffort: body.reasoning_effort ?? undefined,
+        user: body.user ?? undefined,
       },
     };
 

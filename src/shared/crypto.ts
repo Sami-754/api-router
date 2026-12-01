@@ -45,28 +45,4 @@ export function decryptSecret(payload: string, masterKey?: string): string {
   ]).toString("utf8");
 }
 
-/** Redact a credential id / secret for logs and API responses. */
-export function redactCredentialId(id: string): string {
-  if (id.length <= 6) return "***";
-  return `${id.slice(0, 3)}…${id.slice(-3)}`;
-}
-
-/** Remove exact secret values (including URL-encoded echoes) from upstream errors. */
-export function redactSecrets(message: string, secrets: string[]): string {
-  let safe = message;
-  for (const secret of secrets) {
-    if (!secret) continue;
-    for (const value of new Set([secret, encodeURIComponent(secret)])) {
-      safe = safe.split(value).join("[redacted]");
-    }
-  }
-  return safe;
-}
-
-export function newId(prefix: string): string {
-  return `${prefix}_${randomBytes(8).toString("hex")}`;
-}
-
-export function nowIso(): string {
-  return new Date().toISOString();
-}
+export { redactCredentialId, redactSecrets, newId, nowIso } from "./redact.js";

@@ -1,4 +1,5 @@
-import { decryptSecret, newId, redactSecrets } from "../shared/crypto.js";
+import { decryptSecret } from "../shared/crypto.js";
+import { newId, redactSecrets } from "../shared/redact.js";
 import type {
   Capability,
   ProviderErrorClass,
@@ -31,6 +32,8 @@ export interface RouterOptions {
   fetchImpl?: typeof fetch;
   /** Resolve provider base URL: provider record baseUrl or adapter default. */
   defaultBaseUrls?: Record<string, string>;
+  /** Optional custom decryptor (e.g. WebCrypto cache in Workers). */
+  decryptSecret?: (encrypted: string) => string;
 }
 
 export interface EligibilityResult {
@@ -121,6 +124,7 @@ export class Router {
   private timeoutMs: number;
   private fetchImpl?: typeof fetch;
   private defaultBaseUrls: Record<string, string>;
+  private decryptFn: (encrypted: string) => string;
   /** Next start slot for equal-scored credentials of each provider. */
   private keyCursor = new Map<string, number>();
 
@@ -133,6 +137,7 @@ export class Router {
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.fetchImpl = opts.fetchImpl;
     this.defaultBaseUrls = opts.defaultBaseUrls ?? {};
+    this.decryptFn = opts.decryptSecret ?? decryptSecret;
   }
 
   resolvePolicy(hint?: RoutingHint): RoutingPolicyName {
@@ -970,7 +975,7 @@ export class Router {
     }
     return {
       ...route,
-      credentialSecret: decryptSecret(cred.secretEncrypted),
+      credentialSecret: this.decryptFn(cred.secretEncrypted),
       effectiveBaseUrl,
     };
   }
@@ -1106,10 +1111,15 @@ function extractUsage(response: NormalizedResponse): {
 
 function estimateTokensOf(request: NormalizedRequest): number {
   if (request.kind !== "llm.chat") return 64;
-  const chars = request.body.messages.reduce(
-    (n, m) => n + (m.content ? m.content.length : 0),
-    0,
-  );
+  const chars = request.body.messages.reduce((n, m) => {
+    if (!m.content) return n;
+    return (
+      n +
+      (typeof m.content === "string"
+        ? m.content.length
+        : JSON.stringify(m.content).length)
+    );
+  }, 0);
   return estimateTokensFromChars(chars);
 }
 

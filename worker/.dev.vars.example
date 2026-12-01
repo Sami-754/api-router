@@ -1,0 +1,5 @@
+# Local-only secrets for `wrangler dev`. Never commit this file.
+# Generate with: openssl rand -base64 32
+MASTER_KEY=
+# Bearer token clients must send to /v1/* and /api/*.
+ROUTER_API_KEY=
