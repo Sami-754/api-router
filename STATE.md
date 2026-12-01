@@ -16,15 +16,14 @@
 
 ### Local Node Server + Dashboard
 
-- **Service:** `api-router.service` (systemd user unit `deploy/api-router.service`, loopback `http://127.0.0.1:4500`, `./data/router.db`, no auth by design). Rebuild/restart with `pnpm build && systemctl --user restart api-router.service`.
-- **Dashboard:** React 19 + Vite + TypeScript in `web/` served at `/dashboard` (`pnpm web:build`). Key-first `/add` page auto-provisions Exa, Tavily, Firecrawl, and ZenRows adapters/mappings.
-- **MCP server:** stdio wrapper via `pnpm mcp` (`src/server/mcp.ts`).
+- **Service:** Local systemd daemon removed (2026-12-01); Cloudflare Worker is the active deployment. Local server can still be run on demand (`pnpm dev` or `pnpm build && pnpm start` on `http://127.0.0.1:4500`, React dashboard at `/dashboard`).
+- **MCP server:** stdio wrapper via `pnpm mcp` (`src/server/mcp.ts`), supports `ROUTER_API_KEY` bearer auth (env or `worker/.dev.vars`) for forwarding directly to the Cloudflare Worker.
 - **Shell note:** if `NODE_ENV=production` is set in the environment, use `pnpm install --prod=false` to install devDependencies.
 
 ### Verification
 
 - `pnpm typecheck`, `pnpm lint`, `pnpm format:check`: clean across `src/`, `web/`, and `worker/`.
-- `vitest run`: **17/17 test files, 137/137 tests passing** (including `worker/test/worker.test.ts`).
+- `vitest run`: **17/17 test files, 138/138 tests passing** (including `worker/test/worker.test.ts` and `tests/mcp.test.ts`).
 - Live Worker verified: `/healthz`, `/v1/models`, `/v1/models/:id`, `/v1/chat/completions` (sync + SSE), `/v1/responses` (sync + SSE), `openrouter/free`, and automatic multi-key failover.
 
 ### Documentation Layout

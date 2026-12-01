@@ -141,4 +141,35 @@ describe("MCP wrapper", () => {
     expect(res.isError).toBe(true);
     await client.close();
   });
+
+  it("sends Bearer auth and normalizes trailing /v1 when targeting the Worker", async () => {
+    const seen: Array<{ url: string; auth: string | null }> = [];
+    const server = createMcpServer({
+      routerUrl: "https://worker.example/v1/",
+      apiKey: "rk-mcp-secret",
+      fetchImpl: (async (url, init) => {
+        const headers = new Headers(init?.headers);
+        seen.push({ url: String(url), auth: headers.get("authorization") });
+        return new Response(
+          JSON.stringify({ object: "search.results", results: [] }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.0" });
+    await Promise.all([client.connect(clientT), server.connect(serverT)]);
+    const res = await client.callTool({
+      name: "web_search",
+      arguments: { query: "test" },
+    });
+    expect(res.isError).toBeFalsy();
+    expect(seen).toEqual([
+      {
+        url: "https://worker.example/v1/tools/search",
+        auth: "Bearer rk-mcp-secret",
+      },
+    ]);
+    await client.close();
+  });
 });

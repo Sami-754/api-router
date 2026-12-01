@@ -1,17 +1,22 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parse as parseDotenv } from "dotenv";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-// MCP wrapper around the running router. Thin forwarder only — ALL routing
-// (eligibility, policy scoring, per-key rotation, fallback, accounting) runs
-// in the router core, so every MCP tool call inherits it with zero extra
-// logic here. Same pattern as the /v1/responses and /v1/messages shims.
+// MCP wrapper around the running router (local server or Cloudflare Worker).
+// Thin forwarder only — ALL routing (eligibility, policy scoring, per-key
+// rotation, fallback, accounting) runs in the router core, so every MCP tool
+// call inherits it with zero extra logic here.
 //
-// Run: `pnpm mcp` (env ROUTER_URL, default http://127.0.0.1:4500).
+// Run: `pnpm mcp` (env ROUTER_URL, optional ROUTER_API_KEY).
 // Client config: { "command": "pnpm", "args": ["mcp"], "cwd": "<repo>" }.
 
 export interface McpOptions {
   routerUrl: string;
+  /** Optional bearer token (required when targeting the Cloudflare Worker). */
+  apiKey?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   name?: string;
@@ -37,9 +42,10 @@ interface ToolResult {
 }
 
 export function createMcpServer(opts: McpOptions): McpServer {
-  const base = opts.routerUrl.replace(/\/$/, "");
+  const base = opts.routerUrl.replace(/\/+$/, "").replace(/\/v1$/, "");
   const timeoutMs = opts.timeoutMs ?? 90_000;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const apiKey = opts.apiKey?.trim() || undefined;
   const server = new McpServer({
     name: opts.name ?? "api-router",
     version: opts.version ?? "0.1.0",
@@ -52,9 +58,13 @@ export function createMcpServer(opts: McpOptions): McpServer {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       const res = await fetchImpl(`${base}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
@@ -226,18 +236,29 @@ export function createMcpServer(opts: McpOptions): McpServer {
   return server;
 }
 
+function loadWorkerDevApiKey(): string | undefined {
+  const p = resolve(process.cwd(), "worker/.dev.vars");
+  if (!existsSync(p)) return undefined;
+  try {
+    return parseDotenv(readFileSync(p, "utf8")).ROUTER_API_KEY || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // stdio entrypoint — only when executed directly (`pnpm mcp`), never on import.
 const invokedAs = process.argv[1] ?? "";
 if (
   invokedAs.endsWith("src/server/mcp.ts") ||
   invokedAs.endsWith("dist/server/mcp.js")
 ) {
+  const routerUrl = process.env.ROUTER_URL ?? "http://127.0.0.1:4500";
+  const apiKey = process.env.ROUTER_API_KEY ?? loadWorkerDevApiKey();
   const server = createMcpServer({
-    routerUrl: process.env.ROUTER_URL ?? "http://127.0.0.1:4500",
+    routerUrl,
+    apiKey,
     timeoutMs: Number(process.env.ROUTER_TIMEOUT_MS ?? 90_000),
   });
   await server.connect(new StdioServerTransport());
-  console.error(
-    `[api-router-mcp] serving tools from ${process.env.ROUTER_URL ?? "http://127.0.0.1:4500"}`,
-  );
+  console.error(`[api-router-mcp] serving tools from ${routerUrl}`);
 }

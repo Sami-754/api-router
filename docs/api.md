@@ -125,4 +125,4 @@ Served by the Node server (`src/server/app.ts`) alongside the React/Vite dashboa
 
 ## Stdio MCP Server
 
-`pnpm mcp` (`src/server/mcp.ts`) exposes `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`, and `chat` over stdio, forwarding every call to `ROUTER_URL` (default `http://127.0.0.1:4500`, `ROUTER_TIMEOUT_MS` default `90000`).
+`pnpm mcp` (`src/server/mcp.ts`) exposes `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`, and `chat` over stdio, forwarding every call to `ROUTER_URL` (default `http://127.0.0.1:4500`, `ROUTER_TIMEOUT_MS` default `90000`). When targeting the Cloudflare Worker, pass `ROUTER_API_KEY` (or keep it in gitignored `worker/.dev.vars`, which `pnpm mcp` reads automatically).
