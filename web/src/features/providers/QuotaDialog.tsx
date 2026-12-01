@@ -8,6 +8,7 @@ import {
 import { useAction } from "../../lib/hooks";
 import type { QuotaWindow } from "../../lib/types";
 import { Dialog, Field } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 function toLocalInput(iso?: string | null): string {
   if (!iso) return "";
@@ -99,32 +100,26 @@ export function QuotaDialog({
     >
       <form id="quota-form" className="form-grid" onSubmit={submit}>
         <Field label="Metric">
-          <select
+          <Select
             value={metric}
-            onChange={(event) =>
-              setMetric(event.target.value as QuotaWindow["metric"])
-            }
-          >
-            {QUOTA_METRICS.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+            onChange={(value) => setMetric(value as QuotaWindow["metric"])}
+            options={QUOTA_METRICS.map((item) => ({
+              value: item,
+              label: item,
+            }))}
+          />
         </Field>
         <Field label="Window">
-          <select
+          <Select
             value={windowKind}
-            onChange={(event) =>
-              setWindowKind(event.target.value as QuotaWindow["windowKind"])
+            onChange={(value) =>
+              setWindowKind(value as QuotaWindow["windowKind"])
             }
-          >
-            {WINDOW_KINDS.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+            options={WINDOW_KINDS.map((item) => ({
+              value: item,
+              label: item,
+            }))}
+          />
         </Field>
         <Field label="Limit">
           <input
@@ -154,27 +149,24 @@ export function QuotaDialog({
           />
         </Field>
         <Field label="Source">
-          <select
+          <Select
             value={source}
-            onChange={(event) =>
-              setSource(event.target.value as QuotaWindow["source"])
-            }
-          >
-            {QUOTA_SOURCES.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+            onChange={(value) => setSource(value as QuotaWindow["source"])}
+            options={QUOTA_SOURCES.map((item) => ({
+              value: item,
+              label: item,
+            }))}
+          />
         </Field>
         <Field label="Enforcement">
-          <select
+          <Select
             value={hard ? "true" : "false"}
-            onChange={(event) => setHard(event.target.value === "true")}
-          >
-            <option value="true">hard — blocks routing</option>
-            <option value="false">soft — advisory</option>
-          </select>
+            onChange={(value) => setHard(value === "true")}
+            options={[
+              { value: "true", label: "hard — blocks routing" },
+              { value: "false", label: "soft — advisory" },
+            ]}
+          />
         </Field>
       </form>
     </Dialog>

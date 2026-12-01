@@ -5,6 +5,7 @@ import { ProviderRegistry } from "../src/provider-sdk/registry.js";
 import { ExaAdapter } from "../src/adapters/exa.js";
 import { TavilyAdapter } from "../src/adapters/tavily.js";
 import { FirecrawlAdapter } from "../src/adapters/firecrawl.js";
+import { ZenRowsAdapter } from "../src/adapters/zenrows.js";
 import { defineToolAdapter } from "../src/adapters/tool-base.js";
 import { Router } from "../src/core/router.js";
 import { buildApp } from "../src/server/app.js";
@@ -443,5 +444,478 @@ describe("plug-and-play provider contract", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().results[0].title).toBe("acme");
+  });
+});
+
+describe("zenrows adapter", () => {
+  function setupZenRows(fetchImpl: typeof fetch) {
+    const db = openTestDb();
+    const store = new SqliteStore(db);
+    const registry = new ProviderRegistry();
+    const adapter = new ZenRowsAdapter({ pollMs: 5 });
+    registry.register(adapter);
+    const router = new Router({
+      store,
+      registry,
+      defaultPolicy: "auto",
+      maxAttempts: 4,
+      timeoutMs: 5000,
+      fetchImpl,
+      defaultBaseUrls: { zenrows: "https://api.zenrows.com" },
+    });
+    store.upsertProvider({
+      id: "zenrows",
+      displayName: "ZenRows",
+      baseUrl: "https://api.zenrows.com",
+      enabled: true,
+      priority: 10,
+    });
+    store.upsertAccount({
+      id: "zenrows-main",
+      providerId: "zenrows",
+      enabled: true,
+    });
+    store.createCredential({
+      id: "cred-zenrows-1",
+      accountId: "zenrows-main",
+      secretEncrypted: encryptSecret("zr-secret-token-xyz"),
+      status: "active",
+    });
+    for (const cap of [
+      "web.scrape",
+      "web.extract",
+      "web.crawl",
+      "web.map",
+    ] as const) {
+      store.upsertResource({
+        id: cap,
+        kind: "capability",
+        displayName: cap,
+        capabilities: [cap],
+      });
+      store.upsertProviderResource({
+        resourceId: cap,
+        providerId: "zenrows",
+        upstreamId:
+          cap === "web.scrape" || cap === "web.extract" ? "fetch" : "crawls",
+        capabilities: [cap],
+        enabled: true,
+      });
+    }
+    return { db, store, registry, router, adapter };
+  }
+
+  it("scrapes and extracts markdown via /v1/ with mode=auto and response_type=markdown", async () => {
+    const seenUrls: string[] = [];
+    const fetchImpl = (async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      const parsed = new URL(u);
+      const target = parsed.searchParams.get("url");
+      expect(parsed.pathname).toBe("/v1/");
+      expect(parsed.searchParams.get("apikey")).toBe("zr-secret-token-xyz");
+      expect(parsed.searchParams.get("mode")).toBe("auto");
+      expect(parsed.searchParams.get("response_type")).toBe("markdown");
+      if (target?.includes("fail")) {
+        return new Response(
+          JSON.stringify({
+            code: "REQS001",
+            status: 400,
+            title: "Requests To This Domain Are Forbidden",
+            detail: "Domain forbidden",
+          }),
+          {
+            status: 400,
+            headers: { "Content-Type": "application/problem+json" },
+          },
+        );
+      }
+      return new Response(
+        `# ZenRows Page\n\nBody text here ${"x".repeat(120)}`,
+        {
+          status: 200,
+          headers: { "Content-Type": "text/markdown" },
+        },
+      );
+    }) as typeof fetch;
+
+    const { store, registry, router } = setupZenRows(fetchImpl);
+    const app = await buildApp({
+      store,
+      registry,
+      router,
+      settings: { defaultPolicy: "auto" },
+    });
+
+    const scrape = await app.inject({
+      method: "POST",
+      url: "/v1/tools/scrape",
+      payload: {
+        url: "https://example.com/article",
+        maxChars: 100,
+        routing: { provider: "zenrows" },
+      },
+    });
+    expect(scrape.statusCode).toBe(200);
+    expect(scrape.headers["x-router-via"]).toBe("zenrows/web.scrape");
+    expect(scrape.json()).toMatchObject({
+      object: "scrape.result",
+      url: "https://example.com/article",
+      title: "ZenRows Page",
+    });
+    expect(scrape.json().markdown).toHaveLength(100);
+
+    const extract = await app.inject({
+      method: "POST",
+      url: "/v1/tools/extract",
+      payload: {
+        urls: ["https://example.com/ok", "https://example.com/fail"],
+        routing: { provider: "zenrows" },
+      },
+    });
+    expect(extract.statusCode).toBe(200);
+    const results = extract.json().results as Array<{
+      url: string;
+      content: string;
+      error?: string;
+    }>;
+    expect(results[0].content).toContain("Body text here");
+    expect(results[1].error).toContain("REQS001");
+    expect(results[1].error).toContain("Domain forbidden");
+    expect(seenUrls).toHaveLength(3);
+  });
+
+  it("maps and crawls via /v1/crawls with X-API-Key header and cursor pagination", async () => {
+    let pollStep = 0;
+    const fetchImpl = (async (url, init) => {
+      const u = String(url);
+      const method = (init as RequestInit)?.method ?? "GET";
+      const headers = new Headers((init as RequestInit)?.headers);
+      expect(headers.get("x-api-key")).toBe("zr-secret-token-xyz");
+      expect(u).not.toContain("zr-secret-token-xyz");
+
+      if (u.endsWith("/v1/crawls") && method === "POST") {
+        const body = JSON.parse(String((init as RequestInit).body)) as {
+          output_format?: string;
+        };
+        if (body.output_format === "html") {
+          return new Response(
+            JSON.stringify({
+              crawl_id: "c_crawl_1",
+              status: "running",
+              results: [],
+              next_cursor: "cur_1",
+            }),
+            { status: 202 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            crawl_id: "c_map_1",
+            status: "completed",
+            results: [{ url: "https://site.test/a" }],
+            next_cursor: "cur_map_2",
+          }),
+          { status: 202 },
+        );
+      }
+
+      if (u.includes("/v1/crawls/c_map_1")) {
+        return new Response(
+          JSON.stringify({
+            crawl_id: "c_map_1",
+            status: "completed",
+            results: [{ url: "https://site.test/b" }],
+            next_cursor: null,
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (u.endsWith("/v1/crawls/c_crawl_1?cursor=cur_1")) {
+        pollStep += 1;
+        return new Response(
+          JSON.stringify({
+            crawl_id: "c_crawl_1",
+            status: pollStep >= 2 ? "completed" : "running",
+            results:
+              pollStep >= 2
+                ? [
+                    {
+                      url: "https://site.test/p1",
+                      content_status: "fetched",
+                      content_url: "/v1/crawls/c_crawl_1/contents/cnt_1",
+                    },
+                  ]
+                : [],
+            next_cursor: pollStep >= 2 ? null : "cur_1",
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (u.endsWith("/v1/crawls/c_crawl_1/contents/cnt_1")) {
+        return new Response(
+          "<html><head><title>Page One</title><script>bad()</script></head><body><h1>Heading</h1><p>Hello world</p></body></html>",
+          { status: 200, headers: { "Content-Type": "text/html" } },
+        );
+      }
+
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { store, registry, router } = setupZenRows(fetchImpl);
+    const app = await buildApp({
+      store,
+      registry,
+      router,
+      settings: { defaultPolicy: "auto" },
+    });
+
+    const mapped = await app.inject({
+      method: "POST",
+      url: "/v1/tools/map",
+      payload: { url: "https://site.test", limit: 10 },
+    });
+    expect(mapped.statusCode).toBe(200);
+    expect(mapped.json().links).toEqual([
+      { url: "https://site.test/a" },
+      { url: "https://site.test/b" },
+    ]);
+
+    const crawled = await app.inject({
+      method: "POST",
+      url: "/v1/tools/crawl",
+      payload: { url: "https://site.test", limit: 5 },
+    });
+    expect(crawled.statusCode).toBe(200);
+    expect(crawled.json().pages).toEqual([
+      {
+        url: "https://site.test/p1",
+        title: "Page One",
+        markdown: "# Heading\nHello world",
+      },
+    ]);
+  });
+
+  it("validates keys and reads quota via /v1/subscriptions/self/details without leaking secrets", async () => {
+    const fetchImpl = (async (url, init) => {
+      const u = String(url);
+      const headers = new Headers((init as RequestInit)?.headers);
+      const key = headers.get("x-api-key");
+      if (u.endsWith("/v1/subscriptions/self/details")) {
+        if (key === "bad-key") {
+          return new Response(
+            JSON.stringify({
+              code: "AUTH002",
+              status: 401,
+              title: "Invalid apikey provided (AUTH002)",
+              detail: "Invalid API key.",
+            }),
+            { status: 401 },
+          );
+        }
+        if (key === "rate-key") {
+          return new Response(
+            JSON.stringify({ code: "AUTH008", detail: "Busy" }),
+            { status: 429 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: "ACTIVE",
+            period_ends_at: "2026-12-01T00:00:00Z",
+            usage_credits: 1200,
+            credit_limit: 5000,
+            usage_percent: 24,
+            plan: { name: "Free" },
+          }),
+          { status: 200 },
+        );
+      }
+      // Simulate upstream echoing secret in a 402 error on /v1/
+      return new Response(
+        JSON.stringify({
+          code: "AUTH004",
+          status: 402,
+          detail: "Usage exceeded for zr-secret-token-xyz",
+        }),
+        { status: 402 },
+      );
+    }) as typeof fetch;
+
+    const { adapter, store, registry, router } = setupZenRows(fetchImpl);
+    const ctx = { requestId: "req-1", timeoutMs: 2000, fetchImpl };
+
+    const okRes = await adapter.validateCredential(
+      { id: "c1", accountId: "a1", providerId: "zenrows", secret: "good-key" },
+      ctx,
+    );
+    expect(okRes).toEqual({ ok: true, message: "plan: Free · 24% used" });
+
+    const badRes = await adapter.validateCredential(
+      { id: "c2", accountId: "a1", providerId: "zenrows", secret: "bad-key" },
+      ctx,
+    );
+    expect(badRes).toEqual({ ok: false, message: "Invalid API key." });
+
+    const incRes = await adapter.validateCredential(
+      { id: "c3", accountId: "a1", providerId: "zenrows", secret: "rate-key" },
+      ctx,
+    );
+    expect(incRes.ok).toBe(false);
+    expect(incRes.definitive).toBe(false);
+
+    const quotas = await adapter.getQuota(
+      { id: "c1", accountId: "a1", providerId: "zenrows", secret: "good-key" },
+      ctx,
+    );
+    expect(quotas).toEqual([
+      {
+        metric: "credits",
+        limitValue: 5000,
+        usedValue: 1200,
+        remainingValue: 3800,
+        windowKind: "calendar_month",
+        resetAt: "2026-12-01T00:00:00Z",
+        source: "provider_api",
+      },
+    ]);
+
+    const app = await buildApp({
+      store,
+      registry,
+      router,
+      settings: { defaultPolicy: "auto" },
+    });
+    const failed = await app.inject({
+      method: "POST",
+      url: "/v1/tools/scrape",
+      payload: {
+        url: "https://example.com",
+        routing: { provider: "zenrows" },
+      },
+    });
+    expect(failed.statusCode).toBe(429);
+    expect(JSON.stringify(failed.json())).not.toContain("zr-secret-token-xyz");
+    expect(JSON.stringify(store.listRequestLogs(10))).not.toContain(
+      "zr-secret-token-xyz",
+    );
+  });
+
+  it("treats RESP001 as retryable provider_unavailable so fallback works", async () => {
+    const adapter = new ZenRowsAdapter();
+    let calls = 0;
+    const fetchImpl = (async (url) => {
+      calls += 1;
+      const u = String(url);
+      if (u.includes("zenrows")) {
+        return new Response(
+          JSON.stringify({
+            code: "RESP001",
+            status: 422,
+            detail: "Could not get content",
+          }),
+          { status: 422 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            markdown: "# fallback ok",
+            metadata: { sourceURL: "https://x.test" },
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const db = openTestDb();
+    const store = new SqliteStore(db);
+    const registry = new ProviderRegistry();
+    registry.register(adapter);
+    registry.register(new FirecrawlAdapter());
+    const router = new Router({
+      store,
+      registry,
+      defaultPolicy: "priority",
+      fetchImpl,
+      defaultBaseUrls: {
+        zenrows: "https://api.zenrows.com",
+        firecrawl: "https://api.firecrawl.dev",
+      },
+    });
+    store.upsertProvider({
+      id: "zenrows",
+      displayName: "ZenRows",
+      baseUrl: "https://api.zenrows.com",
+      enabled: true,
+      priority: 10,
+    });
+    store.upsertProvider({
+      id: "firecrawl",
+      displayName: "Firecrawl",
+      baseUrl: "https://api.firecrawl.dev",
+      enabled: true,
+      priority: 20,
+    });
+    store.upsertAccount({
+      id: "zr-main",
+      providerId: "zenrows",
+      enabled: true,
+    });
+    store.upsertAccount({
+      id: "fc-main",
+      providerId: "firecrawl",
+      enabled: true,
+    });
+    store.createCredential({
+      id: "cred-zr",
+      accountId: "zr-main",
+      secretEncrypted: encryptSecret("zr-k"),
+      status: "active",
+    });
+    store.createCredential({
+      id: "cred-fc",
+      accountId: "fc-main",
+      secretEncrypted: encryptSecret("fc-k"),
+      status: "active",
+    });
+    store.upsertResource({
+      id: "web.scrape",
+      kind: "capability",
+      displayName: "Web scrape",
+      capabilities: ["web.scrape"],
+    });
+    store.upsertProviderResource({
+      resourceId: "web.scrape",
+      providerId: "zenrows",
+      upstreamId: "fetch",
+      capabilities: ["web.scrape"],
+      enabled: true,
+    });
+    store.upsertProviderResource({
+      resourceId: "web.scrape",
+      providerId: "firecrawl",
+      upstreamId: "scrape",
+      capabilities: ["web.scrape"],
+      enabled: true,
+    });
+
+    const app = await buildApp({
+      store,
+      registry,
+      router,
+      settings: { defaultPolicy: "priority" },
+    });
+    const res = await app.inject({
+      method: "POST",
+      url: "/v1/tools/scrape",
+      payload: { url: "https://x.test" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["x-router-via"]).toBe("firecrawl/web.scrape");
+    expect(calls).toBe(2);
   });
 });

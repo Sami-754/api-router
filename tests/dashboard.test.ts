@@ -126,6 +126,7 @@ describe("dashboard management APIs", () => {
       "groq",
       "openrouter",
       "tavily",
+      "zenrows",
     ]);
     const groq = adapters.find((adapter) => adapter.id === "groq");
     expect(groq?.capabilities).toContain("llm.chat");
@@ -133,6 +134,14 @@ describe("dashboard management APIs", () => {
     const tavily = adapters.find((adapter) => adapter.id === "tavily");
     expect(tavily?.kind).toBe("tool");
     expect(tavily?.capabilities).toContain("web.search");
+    const zenrows = adapters.find((adapter) => adapter.id === "zenrows");
+    expect(zenrows?.kind).toBe("tool");
+    expect(zenrows?.capabilities).toEqual([
+      "web.scrape",
+      "web.extract",
+      "web.crawl",
+      "web.map",
+    ]);
   });
 
   it("provisions a tool provider, account, key and routes", async () => {
@@ -200,6 +209,28 @@ describe("dashboard management APIs", () => {
       payload: { providerId: "nope", secret: "x" },
     });
     expect(unknown.statusCode).toBe(404);
+
+    const zr = await app.inject({
+      method: "POST",
+      url: "/api/keys",
+      payload: { providerId: "zenrows", secret: "zr-test-key", label: "main" },
+    });
+    expect(zr.statusCode).toBe(201);
+    const zrData = zr.json().data as {
+      provider: { id: string; created: boolean };
+      toolRoutes: string[];
+    };
+    expect(zrData.provider).toMatchObject({ id: "zenrows", created: true });
+    expect(zrData.toolRoutes).toEqual([
+      "web.scrape",
+      "web.extract",
+      "web.crawl",
+      "web.map",
+    ]);
+    expect(store.getProvider("zenrows")?.baseUrl).toBe(
+      "https://api.zenrows.com",
+    );
+    expect(registry.get("zenrows")).toBeDefined();
   });
 
   it("sync maintenance pulls live catalogs and reports auto:free rows", async () => {

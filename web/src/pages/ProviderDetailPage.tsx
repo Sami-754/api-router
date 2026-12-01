@@ -26,6 +26,7 @@ import { AccountDialog } from "../features/providers/AccountDialog";
 import { AddKeyDialog } from "../features/providers/AddKeyDialog";
 import { QuotaDialog } from "../features/providers/QuotaDialog";
 import { CredentialRow } from "../features/providers/CredentialRow";
+import { Select } from "../components/Select";
 import {
   Badge,
   Button,
@@ -435,15 +436,16 @@ export function ProviderDetailPage() {
             />
           </Field>
           <Field label="State">
-            <select
+            <Select
               value={config.enabled ? "true" : "false"}
-              onChange={(event) =>
-                setConfig({ ...config, enabled: event.target.value === "true" })
+              onChange={(value) =>
+                setConfig({ ...config, enabled: value === "true" })
               }
-            >
-              <option value="true">enabled</option>
-              <option value="false">disabled</option>
-            </select>
+              options={[
+                { value: "true", label: "enabled" },
+                { value: "false", label: "disabled" },
+              ]}
+            />
           </Field>
           <div className="form-actions field--full">
             <Button type="submit" variant="primary" busy={saving}>

@@ -21,6 +21,7 @@ import {
   Section,
   Skeleton,
 } from "../../components/ui";
+import { Combobox, Select } from "../../components/Select";
 
 interface AddResult {
   modelId: string;
@@ -202,26 +203,25 @@ export function AddModelForm() {
           error={nameError ?? undefined}
           className="field--full"
         >
-          <input
-            list="admin-model-names"
+          <Combobox
             value={modelName}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={setModel}
             placeholder="my-model"
-            autoComplete="off"
             required
-          />
-          <datalist id="admin-model-names">
-            {(resources.data ?? [])
+            options={(resources.data ?? [])
               .filter((resource) => resource.kind === "llm_model")
               .map((resource) => {
                 const logical = resource.id.replace(/^llm:model:/, "");
-                return (
-                  <option key={resource.id} value={logical}>
-                    {resource.displayName}
-                  </option>
-                );
+                return {
+                  value: logical,
+                  label: logical,
+                  hint:
+                    resource.displayName !== logical
+                      ? resource.displayName
+                      : undefined,
+                };
               })}
-          </datalist>
+          />
         </Field>
 
         {existing ? (
@@ -287,20 +287,21 @@ export function AddModelForm() {
           label="Provider route"
           hint="Optional. Without one the model has no executable route."
         >
-          <select
+          <Select
             value={providerId}
-            onChange={(event) => {
-              setProviderId(event.target.value);
+            onChange={(value) => {
+              setProviderId(value);
               setResult(null);
             }}
-          >
-            <option value="">No route yet</option>
-            {(providers.data ?? []).map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.displayName} ({provider.id})
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "No route yet" },
+              ...(providers.data ?? []).map((provider) => ({
+                value: provider.id,
+                label: provider.displayName,
+                hint: provider.id,
+              })),
+            ]}
+          />
         </Field>
         <Field
           label="Upstream model ID"

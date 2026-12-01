@@ -218,7 +218,7 @@
 
 .input,
 .select,
-.field input,
+.field input:not(.select-required-proxy):not(.select-search__input),
 .field select,
 .field textarea {
   width: 100%;
@@ -258,12 +258,336 @@
 
 .input:focus,
 .select:focus,
-.field input:focus,
+.field input:not(.select-required-proxy):not(.select-search__input):focus,
 .field select:focus,
 .field textarea:focus {
   outline: none;
   border-color: var(--accent-line);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Custom Select & Combobox */
+.select-root {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.select-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--ink-2);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  transition:
+    border-color var(--ease),
+    background var(--ease),
+    box-shadow var(--ease);
+}
+
+.select-trigger:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--ink-3);
+}
+
+.select-trigger:focus-visible,
+.select-trigger--open {
+  outline: none;
+  border-color: var(--accent-line);
+  background: var(--ink-3);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.select-trigger--placeholder .select-trigger__text {
+  color: var(--text-3);
+}
+
+.select-trigger__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-trigger__hint {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.select-trigger__chevron {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  transition:
+    transform var(--ease),
+    color var(--ease);
+}
+
+.select-trigger:hover:not(:disabled) .select-trigger__chevron,
+.select-trigger--open .select-trigger__chevron {
+  color: var(--text-2);
+}
+
+.select-root--open .select-trigger__chevron,
+.combobox--open .select-trigger__chevron {
+  transform: rotate(180deg);
+}
+
+.select-required-proxy {
+  position: absolute;
+  inset: auto 0 0 0;
+  width: 100%;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  padding: 0;
+}
+
+.combobox {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.field .combobox__input {
+  padding-right: 30px;
+}
+
+.combobox__toggle {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  width: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 0 calc(var(--r-sm) - 1px) calc(var(--r-sm) - 1px) 0;
+  background: transparent;
+  color: var(--text-3);
+  transition:
+    color var(--ease),
+    background var(--ease);
+}
+
+.combobox__toggle:hover:not(:disabled) {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+@keyframes select-pop-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes select-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.select-menu {
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: #14161d;
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.62),
+    0 2px 8px rgba(0, 0, 0, 0.36);
+  transform-origin: top center;
+  animation: select-pop-down 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.select-menu--top {
+  transform-origin: bottom center;
+  animation: select-pop-up 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.select-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 2px 5px;
+  padding: 0 8px;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--ink-1);
+}
+
+.select-search:focus-within {
+  border-color: var(--accent-line);
+}
+
+.select-search__icon {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.select-search__input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 0;
+}
+
+.select-search__input::placeholder {
+  color: var(--text-3);
+}
+
+.select-search__input:focus {
+  outline: none;
+}
+
+.select-search__clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+}
+
+.select-search__clear:hover {
+  background: var(--ink-4);
+  color: var(--text);
+}
+
+.select-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.select-group {
+  padding: 7px 9px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.select-group:not(:first-child) {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  transition:
+    background 90ms ease,
+    color 90ms ease;
+}
+
+.select-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.select-option--active:not(:disabled),
+.select-option:hover:not(:disabled) {
+  background: var(--ink-4);
+  color: var(--text);
+}
+
+.select-option--selected {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.select-option--selected.select-option--active,
+.select-option--selected:hover:not(:disabled) {
+  background: rgba(96, 98, 239, 0.22);
+}
+
+.select-option__body {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.select-option__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-option__hint {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.select-option__check {
+  flex: 0 0 auto;
+  color: var(--accent-hover);
+}
+
+.select-empty {
+  padding: 14px 10px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
 }
 
 .field select,

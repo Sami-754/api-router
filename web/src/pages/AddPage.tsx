@@ -2,12 +2,19 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, Section, Tabs } from "../components/ui";
 import { AddKeyForm } from "../features/keys/AddKeyForm";
+import { KeyCatalog } from "../features/keys/KeyCatalog";
 import { AddModelForm } from "../features/models/AddModelForm";
 
 type AddTab = "key" | "model";
 
 export function AddPage() {
   const [tab, setTab] = useState<AddTab>("key");
+  const [selectedProvider, setSelectedProvider] = useState("");
+
+  const pickProviderForKey = (providerId: string) => {
+    setSelectedProvider(providerId);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   return (
     <div className="page">
@@ -34,7 +41,14 @@ export function AddPage() {
       </div>
 
       <div className="admin-layout">
-        {tab === "key" ? <AddKeyForm /> : <AddModelForm />}
+        {tab === "key" ? (
+          <AddKeyForm
+            providerId={selectedProvider}
+            onProviderChange={setSelectedProvider}
+          />
+        ) : (
+          <AddModelForm />
+        )}
 
         <div className="admin-side">
           {tab === "key" ? (
@@ -44,8 +58,8 @@ export function AddPage() {
             >
               <ol className="admin-steps">
                 <li>
-                  Pick the provider adapter. Tavily/Exa/Firecrawl can be created
-                  from a key even if they have no provider row yet.
+                  Pick the provider adapter. Tavily/Exa/Firecrawl/ZenRows can be
+                  created from a key even if they have no provider row yet.
                 </li>
                 <li>
                   Paste the API key. It is encrypted at rest and never returned
@@ -107,6 +121,8 @@ export function AddPage() {
           </Section>
         </div>
       </div>
+
+      {tab === "key" && <KeyCatalog onAddForProvider={pickProviderForKey} />}
     </div>
   );
 }

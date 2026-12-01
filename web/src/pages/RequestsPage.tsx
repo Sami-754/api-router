@@ -19,6 +19,7 @@ import {
   StatusPill,
   statusTone,
 } from "../components/ui";
+import { Select } from "../components/Select";
 
 const PAGE_SIZE = 50;
 
@@ -140,62 +141,58 @@ export function RequestsPage() {
         </label>
         <label className="field">
           <span className="field__label">Status</span>
-          <select
+          <Select
             value={status}
-            onChange={(event) => {
-              setStatus(event.target.value);
+            onChange={(value) => {
+              setStatus(value);
               setPage(1);
             }}
-          >
-            <option value="">all</option>
-            <option value="success">success</option>
-            <option value="error">error</option>
-          </select>
+            options={[
+              { value: "", label: "all" },
+              { value: "success", label: "success" },
+              { value: "error", label: "error" },
+            ]}
+          />
         </label>
         <label className="field">
           <span className="field__label">Provider</span>
-          <select
+          <Select
             value={provider}
-            onChange={(event) => {
-              setProvider(event.target.value);
+            onChange={(value) => {
+              setProvider(value);
               setPage(1);
             }}
-          >
-            <option value="">all</option>
-            {providers.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "all" },
+              ...providers.map((item) => ({ value: item, label: item })),
+            ]}
+          />
         </label>
         <label className="field">
           <span className="field__label">Capability</span>
-          <select
+          <Select
             value={capability}
-            onChange={(event) => {
-              setCapability(event.target.value);
+            onChange={(value) => {
+              setCapability(value);
               setPage(1);
             }}
-          >
-            <option value="">all</option>
-            {CAPABILITIES.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "all" },
+              ...CAPABILITIES.map((item) => ({ value: item, label: item })),
+            ]}
+          />
         </label>
         <label className="field">
           <span className="field__label">Window</span>
-          <select
+          <Select
             value={window}
-            onChange={(event) => setWindow(event.target.value)}
-          >
-            <option value="1h">last hour</option>
-            <option value="24h">last 24h</option>
-            <option value="all">all loaded</option>
-          </select>
+            onChange={setWindow}
+            options={[
+              { value: "1h", label: "last hour" },
+              { value: "24h", label: "last 24h" },
+              { value: "all", label: "all loaded" },
+            ]}
+          />
         </label>
         {(query || status || provider || capability || window !== "all") && (
           <Button

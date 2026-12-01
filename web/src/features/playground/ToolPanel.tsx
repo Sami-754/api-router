@@ -3,6 +3,7 @@ import { POLICIES } from "../../lib/constants";
 import type { Provider } from "../../lib/types";
 import { ResultView } from "./ResultView";
 import { Badge, Button, CopyButton, Field, Notice } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 interface ToolResult {
   json: unknown;
@@ -177,15 +178,14 @@ export function ToolPanel({
                   />
                 </Field>
                 <Field label="Main content">
-                  <select
+                  <Select
                     value={value("onlyMainContent")}
-                    onChange={(event) =>
-                      setValue("onlyMainContent", event.target.value)
-                    }
-                  >
-                    <option value="true">only main</option>
-                    <option value="false">full page</option>
-                  </select>
+                    onChange={(next) => setValue("onlyMainContent", next)}
+                    options={[
+                      { value: "true", label: "only main" },
+                      { value: "false", label: "full page" },
+                    ]}
+                  />
                 </Field>
               </div>
             </>
@@ -233,30 +233,28 @@ export function ToolPanel({
           )}
           <div className="form-grid">
             <Field label="Provider pin">
-              <select
+              <Select
                 value={providerPin}
-                onChange={(event) => setProviderPin(event.target.value)}
-              >
-                <option value="">(none)</option>
-                {providers.map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.id}
-                  </option>
-                ))}
-              </select>
+                onChange={setProviderPin}
+                options={[
+                  { value: "", label: "(none)" },
+                  ...providers.map((provider) => ({
+                    value: provider.id,
+                    label: provider.displayName,
+                    hint: provider.id,
+                  })),
+                ]}
+              />
             </Field>
             <Field label="Policy">
-              <select
+              <Select
                 value={policy}
-                onChange={(event) => setPolicy(event.target.value)}
-              >
-                <option value="">default</option>
-                {POLICIES.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
+                onChange={setPolicy}
+                options={[
+                  { value: "", label: "default" },
+                  ...POLICIES.map((item) => ({ value: item, label: item })),
+                ]}
+              />
             </Field>
           </div>
           {!available && (

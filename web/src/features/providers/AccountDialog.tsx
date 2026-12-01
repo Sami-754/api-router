@@ -3,6 +3,7 @@ import { api } from "../../lib/api";
 import { useAction } from "../../lib/hooks";
 import type { Account } from "../../lib/types";
 import { Dialog, Field } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 export function AccountDialog({
   open,
@@ -91,13 +92,14 @@ export function AccountDialog({
           />
         </Field>
         <Field label="State">
-          <select
+          <Select
             value={enabled ? "true" : "false"}
-            onChange={(event) => setEnabled(event.target.value === "true")}
-          >
-            <option value="true">enabled</option>
-            <option value="false">disabled</option>
-          </select>
+            onChange={(value) => setEnabled(value === "true")}
+            options={[
+              { value: "true", label: "enabled" },
+              { value: "false", label: "disabled" },
+            ]}
+          />
         </Field>
       </form>
     </Dialog>

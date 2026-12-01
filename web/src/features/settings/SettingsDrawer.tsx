@@ -18,6 +18,7 @@ import {
   Notice,
   Section,
 } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 const ENDPOINTS = [
   { label: "OpenAI base URL", path: "/v1" },
@@ -142,16 +143,11 @@ export function SettingsDrawer({
           style={{ alignItems: "flex-end" }}
         >
           <Field label="Default policy">
-            <select
+            <Select
               value={policy}
-              onChange={(event) => setPolicy(event.target.value)}
-            >
-              {POLICIES.map((item) => (
-                <option key={item} value={item}>
-                  {item}
-                </option>
-              ))}
-            </select>
+              onChange={setPolicy}
+              options={POLICIES.map((item) => ({ value: item, label: item }))}
+            />
           </Field>
           <Button type="submit" variant="primary" busy={savingPolicy}>
             Save

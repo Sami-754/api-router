@@ -5,6 +5,7 @@ import type { Capability } from "../shared/types.js";
 import { ExaAdapter } from "../adapters/exa.js";
 import { TavilyAdapter } from "../adapters/tavily.js";
 import { FirecrawlAdapter } from "../adapters/firecrawl.js";
+import { ZenRowsAdapter } from "../adapters/zenrows.js";
 
 export interface ToolRouteSpec {
   capability: Capability;
@@ -62,6 +63,17 @@ export const TOOL_PROVIDERS: Record<string, ToolProviderSpec> = {
       { capability: "web.map", upstreamId: "map" },
     ],
   },
+  zenrows: {
+    id: "zenrows",
+    displayName: "ZenRows",
+    baseUrl: "https://api.zenrows.com",
+    routes: [
+      { capability: "web.scrape", upstreamId: "fetch" },
+      { capability: "web.extract", upstreamId: "fetch" },
+      { capability: "web.crawl", upstreamId: "crawls" },
+      { capability: "web.map", upstreamId: "crawls" },
+    ],
+  },
 };
 
 const TOOL_RESOURCES: Array<{ id: Capability; displayName: string }> = [
@@ -113,6 +125,7 @@ export function createToolAdapter(
   if (id === "exa") return new ExaAdapter(baseUrl);
   if (id === "tavily") return new TavilyAdapter(baseUrl);
   if (id === "firecrawl") return new FirecrawlAdapter(baseUrl);
+  if (id === "zenrows") return new ZenRowsAdapter(baseUrl);
   return null;
 }
 

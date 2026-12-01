@@ -14,6 +14,7 @@ import {
   Section,
   Skeleton,
 } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 interface AddKeyResult {
   provider: { id: string; displayName: string; created: boolean };
@@ -30,13 +31,24 @@ interface AddKeyResult {
   toolRoutes: string[];
 }
 
-export function AddKeyForm() {
+export function AddKeyForm({
+  providerId: controlledProviderId,
+  onProviderChange,
+}: {
+  providerId?: string;
+  onProviderChange?: (providerId: string) => void;
+} = {}) {
   const { bump } = useRefresh();
   const { notify } = useToast();
   const { run, busy } = useAction();
   const adapters = useApi<AdapterInfo[]>("/api/adapters");
 
-  const [providerId, setProviderId] = useState("");
+  const [uncontrolledProviderId, setUncontrolledProviderId] = useState("");
+  const providerId = controlledProviderId ?? uncontrolledProviderId;
+  const setProviderId = (value: string) => {
+    if (onProviderChange) onProviderChange(value);
+    else setUncontrolledProviderId(value);
+  };
   const [secret, setSecret] = useState("");
   const [label, setLabel] = useState("");
   const [result, setResult] = useState<AddKeyResult | null>(null);
@@ -93,34 +105,30 @@ export function AddKeyForm() {
           hint="Tool providers can be provisioned from a key; LLM provider rows already exist."
           className="field--full"
         >
-          <select
+          <Select
             value={providerId}
-            onChange={(event) => {
-              setProviderId(event.target.value);
+            onChange={(value) => {
+              setProviderId(value);
               setResult(null);
             }}
+            placeholder="Select provider…"
             required
-          >
-            <option value="">Select provider…</option>
-            {tools.length > 0 && (
-              <optgroup label="Tool providers">
-                {tools.map((adapter) => (
-                  <option key={adapter.id} value={adapter.id}>
-                    {adapter.displayName} ({adapter.id})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            {llms.length > 0 && (
-              <optgroup label="LLM providers">
-                {llms.map((adapter) => (
-                  <option key={adapter.id} value={adapter.id}>
-                    {adapter.displayName} ({adapter.id})
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
+            options={[
+              { value: "", label: "Select provider…" },
+              ...tools.map((adapter) => ({
+                value: adapter.id,
+                label: adapter.displayName,
+                hint: adapter.id,
+                group: "Tool providers",
+              })),
+              ...llms.map((adapter) => ({
+                value: adapter.id,
+                label: adapter.displayName,
+                hint: adapter.id,
+                group: "LLM providers",
+              })),
+            ]}
+          />
         </Field>
 
         {selected && (

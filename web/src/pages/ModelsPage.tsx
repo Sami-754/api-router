@@ -25,6 +25,7 @@ import {
   Skeleton,
   Tabs,
 } from "../components/ui";
+import { Select } from "../components/Select";
 
 const PAGE_SIZE = 50;
 
@@ -226,37 +227,38 @@ export function ModelsPage() {
         </label>
         <label className="field">
           <span className="field__label">Capability</span>
-          <select
+          <Select
             value={capFilter}
-            onChange={(event) => {
-              setCapFilter(event.target.value);
+            onChange={(value) => {
+              setCapFilter(value);
               setPage(1);
             }}
-          >
-            <option value="">all</option>
-            {CAPABILITIES.map((capability) => (
-              <option key={capability} value={capability}>
-                {capability}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "all" },
+              ...CAPABILITIES.map((capability) => ({
+                value: capability,
+                label: capability,
+              })),
+            ]}
+          />
         </label>
         <label className="field">
           <span className="field__label">Provider</span>
-          <select
+          <Select
             value={providerFilter}
-            onChange={(event) => {
-              setProviderFilter(event.target.value);
+            onChange={(value) => {
+              setProviderFilter(value);
               setPage(1);
             }}
-          >
-            <option value="">all</option>
-            {(providers.data ?? []).map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.id}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: "all" },
+              ...(providers.data ?? []).map((provider) => ({
+                value: provider.id,
+                label: provider.displayName,
+                hint: provider.id,
+              })),
+            ]}
+          />
         </label>
         <label className="check-row">
           <input

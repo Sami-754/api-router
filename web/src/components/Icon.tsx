@@ -23,7 +23,8 @@ export type IconName =
   | "stop"
   | "send"
   | "arrow-right"
-  | "info";
+  | "info"
+  | "search";
 
 const paths: Record<IconName, ReactNode> = {
   gauge: (
@@ -113,6 +114,12 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="8.5" />
       <path d="M12 11v5M12 8v.1" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4 4" />
     </>
   ),
 };

@@ -22,7 +22,7 @@ const providerField = z
   .string()
   .optional()
   .describe(
-    "Pin to one provider (e.g. exa, tavily, firecrawl). Omit for auto-routing.",
+    "Pin to one provider (e.g. exa, tavily, firecrawl, zenrows). Omit for auto-routing.",
   );
 
 const policyField = z

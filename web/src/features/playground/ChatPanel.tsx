@@ -11,6 +11,7 @@ import {
   Notice,
   StatusPill,
 } from "../../components/ui";
+import { Combobox, Select } from "../../components/Select";
 
 interface ChatMeta {
   via?: string | null;
@@ -241,46 +242,41 @@ export function ChatPanel() {
             label="Model"
             hint="Use provider::model to pin, or auto:free for the free pool."
           >
-            <input
+            <Combobox
               value={model}
-              onChange={(event) => setModel(event.target.value)}
-              list="playground-models"
+              onChange={setModel}
               placeholder="auto:free"
+              options={(models.data ?? []).map((item) => ({
+                value: item.id,
+                label: item.id,
+              }))}
             />
-            <datalist id="playground-models">
-              {(models.data ?? []).map((item) => (
-                <option key={item.id} value={item.id} />
-              ))}
-            </datalist>
           </Field>
           <div className="form-grid">
             <Field label="Provider pin">
-              <input
+              <Combobox
                 value={provider}
-                onChange={(event) => setProvider(event.target.value)}
-                list="playground-providers"
+                onChange={setProvider}
                 placeholder="(none)"
+                options={(providers.data ?? []).map((item) => ({
+                  value: item.id,
+                  label: item.displayName,
+                  hint: item.id,
+                }))}
               />
-              <datalist id="playground-providers">
-                {(providers.data ?? []).map((item) => (
-                  <option key={item.id} value={item.id} />
-                ))}
-              </datalist>
             </Field>
             <Field label="Policy">
-              <select
+              <Select
                 value={policy}
-                onChange={(event) => setPolicy(event.target.value)}
-              >
-                <option value="">
-                  default ({settings.data?.defaultPolicy ?? "auto"})
-                </option>
-                {POLICIES.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
+                onChange={setPolicy}
+                options={[
+                  {
+                    value: "",
+                    label: `default (${settings.data?.defaultPolicy ?? "auto"})`,
+                  },
+                  ...POLICIES.map((item) => ({ value: item, label: item })),
+                ]}
+              />
             </Field>
           </div>
           <label className="check-row">

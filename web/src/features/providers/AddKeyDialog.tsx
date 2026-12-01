@@ -3,6 +3,7 @@ import { api } from "../../lib/api";
 import { useAction } from "../../lib/hooks";
 import type { Account, Credential } from "../../lib/types";
 import { Dialog, Field, Notice } from "../../components/ui";
+import { Select } from "../../components/Select";
 
 export function AddKeyDialog({
   open,
@@ -70,18 +71,17 @@ export function AddKeyDialog({
       )}
       <form id="add-key-form" className="form-grid" onSubmit={submit}>
         <Field label="Account" className="field--full">
-          <select
+          <Select
             value={selectedAccount}
-            onChange={(event) => setSelectedAccount(event.target.value)}
+            onChange={setSelectedAccount}
             required
-          >
-            {accounts.map((account) => (
-              <option key={account.id} value={account.id}>
-                {account.id}{" "}
-                {account.displayName ? `— ${account.displayName}` : ""}
-              </option>
-            ))}
-          </select>
+            options={accounts.map((account) => ({
+              value: account.id,
+              label: account.displayName
+                ? `${account.id} — ${account.displayName}`
+                : account.id,
+            }))}
+          />
         </Field>
         <Field label="Label" hint="Human-friendly note, e.g. main or backup.">
           <input
