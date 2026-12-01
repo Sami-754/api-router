@@ -1,28 +1,37 @@
-# API reference
+# API Reference
 
-Base URL: `http://127.0.0.1:4500` by default (see `PORT`/`HOST` in `.env`;
-`.env.example` ships `PORT=4500` — the examples below use your configured port).
+Two runtimes expose the same OpenAI-compatible and web-tool API:
 
-No auth: `/api/*`, `/v1/*` and `/healthz` are all public by design.
-This is a local-first single-user service — bind to loopback (`HOST=127.0.0.1`)
-or trust the local network instead of adding tokens.
+| Runtime | Default Base URL | Auth |
+|---|---|---|
+| **Local Node server** | `http://127.0.0.1:4500` | None (loopback-only local-first service) |
+| **Cloudflare Worker** | `https://api-router.adnanahmedsami7.workers.dev` | `Authorization: Bearer <ROUTER_API_KEY>` or `x-api-key: <ROUTER_API_KEY>` on all `/v1/*` and `/api/*` routes (`/healthz` is public) |
 
-## LLM compatibility
+---
 
-### `GET /v1/models`
+## Health
 
-Lists canonical LLM resources in OpenAI list shape. `id` is the logical model
-name (canonical id minus the `llm:model:` prefix).
+- `GET /healthz` → `{"ok": true, "db": "connected"}` (Worker) or `{"ok": true}` (local)
+
+---
+
+## OpenAI-Compatible & Protocol Endpoints
+
+On the Cloudflare Worker, duplicate/trailing slashes are normalized and `/models`, `/models/:id`, `/chat/completions`, `/responses`, and `/messages` also work without the `/v1` prefix.
+
+### `GET /v1/models` & `GET /v1/models/:id`
+
+- `GET /v1/models` — Returns OpenAI list `{ object: "list", data: [{ id, object: "model", created, owned_by, capabilities }] }`.
+- `GET /v1/models/:id` (Worker) — Returns a single OpenAI `Model` object for canonical IDs or `provider::model` pins (`404` `model_not_found` if unknown).
 
 ### `POST /v1/chat/completions`
 
-OpenAI-compatible chat completion (non-streaming). Body is the usual OpenAI
-shape plus an optional router extension:
+Standard OpenAI Chat Completions payload (supports `stream: true`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `frequency_penalty`, `presence_penalty`, `seed`, `reasoning_effort`, nullable optional fields, `role: "developer"`, and text-part content arrays) plus optional `routing`:
 
 ```json
 {
-  "model": "nemotron-3-super-120b",
-  "messages": [{"role": "user", "content": "hello"}],
+  "model": "groq::openai/gpt-oss-20b",
+  "messages": [{ "role": "user", "content": "hello" }],
   "routing": {
     "provider": "groq",
     "account": "groq-main",
@@ -34,135 +43,86 @@ shape plus an optional router extension:
 }
 ```
 
-Model forms:
+Model string forms:
+- `"openai/gpt-oss-20b"` — auto-route canonical model across eligible providers/keys.
+- `"groq::openai/gpt-oss-20b"` — pin to provider `groq` (`::` separator preserves `/` in model IDs).
+- `"auto:free"` — virtual alias fanning out across enabled free-tier mappings.
 
-- `"nemotron-3-super-120b"` — auto-route the canonical model.
-- `"groq::nemotron-3-super-120b"` — pin to provider `groq`.
-- `"auto:free"` — virtual alias fanning out across every enabled free-tier
-  model (rebuilt from live mappings on each boot).
-- `"openrouter::nvidia/nemotron-3-super-120b"` — `::` separator keeps working
-  when ids contain `/`.
+Routing headers (body `routing` takes precedence): `X-Router-Provider`, `X-Router-Account`, `X-Router-Credential`, `X-Router-Policy`.
 
-Equivalent routing headers: `X-Router-Provider`, `X-Router-Account`,
-`X-Router-Credential`, `X-Router-Policy`. Body `routing` wins over headers;
-the `provider::model` pin applies when neither sets a provider.
+Response headers: `X-Router-Via`, `X-Router-Policy`, `X-Router-Attempts`, `X-Router-Request-ID`.
 
-Response headers:
+### `POST /v1/responses`
 
-- `X-Router-Via: groq/nvidia/nemotron-3-super-120b`
-- `X-Router-Policy`, `X-Router-Attempts`, `X-Router-Request-ID`
+OpenAI Responses API shim (supports `instructions`, string or item-array `input` including `message`/`developer`/`function_call`/`function_call_output`, flat `tools`, `tool_choice`, `text.format`, `reasoning.effort`, `max_output_tokens`, `stream: true` with `event: response.*` SSE events). Compatible with n8n's OpenAI Chat Model default `Use Responses API: true`.
 
-Errors use the OpenAI envelope: `{ "error": { "message", "type", "code" } }`.
+### `POST /v1/messages`
 
-`stream=true` is supported (SSE `text/event-stream`, OpenAI chunk shape +
-`[DONE]`). The router commits to one route on the first upstream chunk — no
-cross-provider retry after the client has headers. Mid-stream failures end
-the stream and are logged against the committed route.
+Anthropic Messages API shim (`{ model, messages, system?, max_tokens, temperature?, stream? }`, Anthropic error envelope).
 
-## Protocols
+---
 
-- `POST /v1/responses` — OpenAI Responses API shim (`{model, input, stream?}`).
-- `POST /v1/messages` — Anthropic Messages API shim (`{model, messages, max_tokens, stream?}`).
-  Errors use Anthropic's `{type: "error", error: {...}}` envelope.
+## Web Tool Endpoints
 
-## Generic tools
+Capability-addressed routing across configured providers (pin via `routing.provider` or `X-Router-Provider`):
 
-Same routing core as LLMs (eligibility → policy score → key rotation →
-fallback), capability-addressed. Provider pin via `routing.provider` or
-`X-Router-Provider`. Capabilities overlap but are NOT identical per provider:
+| Capability | Exa | Tavily | Firecrawl | ZenRows |
+|---|---|---|---|---|
+| `web.search` | `/search` | `/search` | `/v2/search` | — |
+| `web.scrape` | `/contents` | `/extract` | `/v2/scrape` | `/v1/` |
+| `web.extract` | `/contents` | `/extract` | scrape fan-out | fetch fan-out |
+| `web.crawl` | — | `/crawl` | `/v2/crawl` (polled) | `/v1/crawls` (polled) |
+| `web.map` | — | `/map` | `/v2/map` | `/v1/crawls` |
 
-| Capability | Exa | Tavily | Firecrawl |
-|---|---|---|---|
-| `web.search` | ✅ `/search` | ✅ `/search` | ✅ `/v2/search` |
-| `web.scrape` | ✅ `/contents` | ✅ `/extract` | ✅ `/v2/scrape` |
-| `web.extract` | ✅ `/contents` | ✅ `/extract` | ✅ scrape fan-out |
-| `web.crawl` | ❌ | ✅ `/crawl` | ✅ `/v2/crawl` (async, polled) |
-| `web.map` | ❌ | ✅ `/map` | ✅ `/v2/map` |
+- `POST /v1/tools/search` — `{ query, maxResults?, includeDomains?, excludeDomains?, recencyDays?, routing? }`
+- `POST /v1/tools/scrape` — `{ url, maxChars?, onlyMainContent?, routing? }`
+- `POST /v1/tools/extract` — `{ urls[1..20], query?, routing? }`
+- `POST /v1/tools/crawl` — `{ url, limit?, includePaths?, excludePaths?, routing? }`
+- `POST /v1/tools/map` — `{ url, limit?, routing? }`
 
-- `POST /v1/tools/search` — `{query, maxResults?, includeDomains?, excludeDomains?, recencyDays?, routing?}`
-- `POST /v1/tools/scrape` — `{url, maxChars?, onlyMainContent?, routing?}` → `{object: "scrape.result", url, title?, markdown}`
-- `POST /v1/tools/extract` — `{urls[1..20], query?, routing?}` → `{object: "extract.results", results: [{url, content, title?, error?}]}`
-- `POST /v1/tools/crawl` — `{url, limit?, includePaths?, excludePaths?, routing?}` → `{object: "crawl.results", pages: [{url, markdown?, title?}]}` (Firecrawl jobs are polled to completion server-side, up to the request timeout)
-- `POST /v1/tools/map` — `{url, limit?, routing?}` → `{object: "map.results", links: [{url, title?}]}`
+Usage metrics recorded per capability: `searches`, `pages`, `crawl_units`.
 
-Usage accounting per capability: `searches` (search), `pages` (scrape/extract),
-`crawl_units` (crawl/map) — all visible via `GET /api/usage` and enforced by
-live rate windows like LLM tokens.
+---
 
-## Management
+## Cloudflare Worker Admin API (`/api/admin/*`)
+
+All admin routes require `ROUTER_API_KEY` and never return plaintext secrets.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/adapters` | runtime + installable tool adapters (`kind`, base URL, capabilities) |
-| GET/POST | `/api/providers` | list / upsert provider |
-| PATCH | `/api/providers/:id` | enable/disable, priority, baseUrl |
-| GET/POST | `/api/accounts` | list (optional `?provider=`) / upsert account |
-| GET | `/api/credentials` | list (redacted, optional `?account=`); secrets never returned |
-| POST | `/api/keys` | key-first provisioning (`{providerId, secret, label?, accountId?}`): creates provider/account if missing, stores the encrypted key, registers known tool adapters live and creates tool capability mappings |
-| POST | `/api/credentials` | store a secret for an existing account (`{accountId, secret, label?}`); encrypted at rest |
-| PATCH | `/api/credentials/:id` | change `status` (`active`/`disabled`/`invalid`) or `label` |
-| DELETE | `/api/credentials/:id` | delete a key (quotas, health, usage cascade) |
-| GET | `/api/resources/:id` | single canonical resource (404 if unknown) |
-| GET/POST | `/api/resources` | list / upsert canonical resources |
-| GET/POST | `/api/provider-resources` | canonical ↔ upstream mappings |
-| GET | `/api/routes?resource=&capability=` | expanded executable routes + quotas + health |
-| GET | `/api/routes/counts?capability=` | per-resource route counts in one request (dashboard list views must use this, never one `/api/routes` call per row) |
-| POST | `/api/routing/simulate` | ranked candidates with scores and filter reasons |
-| GET/POST | `/api/quotas` | list (optional `?credential=`) / configure a quota window |
-| GET | `/api/requests?limit=` | per-attempt history with actual routes and credential IDs; secrets excluded |
-| GET | `/api/requests/:id` | single request detail |
-| GET | `/api/usage?credential=&metric=&since=` | live usage sums over usage_events |
-| GET | `/api/overview` | dashboard aggregation (counts, 24h stats) |
-| GET/PATCH | `/api/settings` | runtime default policy (resets on restart) |
-| POST | `/api/credentials/:id/validate` | live probe; definitive 401 marks invalid, inconclusive probes leave state unchanged |
-| POST | `/api/maintenance/validate` | staggered batch: `{provider?, limit?, maxAgeHours?}`; summary includes `inconclusive` |
-| POST | `/api/maintenance/sync` | re-pull live provider catalogs, prune stale mappings, rebuild `auto:free`; returns `{mapped, pruned, skipped, autoFreeMappings}` |
-| DELETE | `/api/quotas/:id` | delete a quota window |
-| PATCH/DELETE | `/api/provider-resources/:id` | enable/disable or delete a mapping |
-| DELETE | `/api/resources/:id`, `/api/accounts/:id`, `/api/providers/:id` | deletes (FK cascades) |
+| `POST` | `/api/admin/import-json` | Validate `{ keys: [{ platform, key, label?, baseUrl?, models?, priority? }], discover? }`, encrypt with `MASTER_KEY`, upsert providers/accounts/keys/routes, refresh `auto:free`; returns redacted summary (`••••abcd`). |
+| `POST` | `/api/admin/sync-models` | Re-pull live `/models` across enabled providers and rebuild `auto:free`. |
+| `GET` | `/api/admin/status` | Providers, counts, credentials with redacted `hint` (`••••abcd`), active cooldowns, quotas, and last 25 request logs. |
+| `PATCH` | `/api/admin/keys/:id` | Update credential `status` (`active`/`disabled`/`invalid`) or `label`. |
+| `DELETE` | `/api/admin/keys/:id` | Delete a credential (cascades quotas/health). |
+| `PUT` | `/api/admin/quotas` | Upsert a quota window on a credential (`burn` / rate-limit routing). |
+| `DELETE` | `/api/admin/quotas/:id` | Delete a quota window. |
 
-Dashboard UI at `GET /dashboard` (React/Vite build in `web/dist`; run
-`pnpm web:build`, or `pnpm dev:web` for the Vite dev server with API proxy).
-The dashboard and `/api/*` are unauthenticated by design. The dashboard exposes
-key/account/quota operations, route inspection and an Add page for key-first
-provisioning plus manual canonical-model/route creation. Adding a new provider
-adapter or tool integration is still a backend change; known tool adapters
-(Exa/Tavily/Firecrawl) can be materialized from a key through `/api/keys`.
+---
 
-Provider and credential PATCH bodies are validated; invalid status/type
-values return 400. Credential labels are trimmed and capped at 128 chars.
-Moving an existing account to another provider returns
-409; create a new account instead. Individual credential probes return
-`definitive: false` when inconclusive, and successful validation preserves
-an explicitly disabled key. Model sync preserves disabled mappings, tools
-and custom canonical mappings; failed discovery can add curated models
-without pruning existing routes.
+## Local Server Management API (`/api/*`) & Dashboard
 
-## MCP server
+Served by the Node server (`src/server/app.ts`) alongside the React/Vite dashboard at `GET /dashboard`:
 
-`pnpm mcp` runs a stdio MCP wrapper around the running router
-(`src/server/mcp.ts`, `@modelcontextprotocol/sdk`). Thin forwarder only —
-every call flows through the same routing core, so rotation, fallback, and
-accounting apply unchanged.
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/adapters` | Runtime + installable tool adapters |
+| `GET/POST/PATCH/DELETE` | `/api/providers`, `/api/providers/:id` | Manage providers |
+| `GET/POST/DELETE` | `/api/accounts`, `/api/accounts/:id` | Manage accounts (`409` on cross-provider move) |
+| `POST` | `/api/keys` | Key-first provisioning (`{ providerId, secret, label?, accountId? }`); auto-registers Exa/Tavily/Firecrawl/ZenRows routes |
+| `GET/POST/PATCH/DELETE` | `/api/credentials`, `/api/credentials/:id` | Manage encrypted credentials (redacted) |
+| `POST` | `/api/credentials/:id/validate` | Live credential probe (`definitive: false` when inconclusive) |
+| `GET/POST/DELETE` | `/api/resources`, `/api/resources/:id` | Manage canonical resources |
+| `GET/POST/PATCH/DELETE` | `/api/provider-resources`, `/api/provider-resources/:id` | Manage canonical ↔ upstream mappings |
+| `GET` | `/api/routes`, `/api/routes/counts` | Expanded routes with quotas/health; batched counts for list views |
+| `POST` | `/api/routing/simulate` | Dry-run candidate ranking and eligibility filter reasons |
+| `GET/POST/DELETE` | `/api/quotas`, `/api/quotas/:id` | Configure quota windows |
+| `GET` | `/api/usage`, `/api/requests`, `/api/requests/:id`, `/api/overview` | Usage sums, per-attempt history, dashboard summary |
+| `GET/PATCH` | `/api/settings` | Runtime default policy |
+| `POST` | `/api/maintenance/validate`, `/api/maintenance/sync` | Batch credential validation / live catalog sync |
 
-Tools: `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`,
-`chat`. Each accepts optional `provider` (pin) and `policy` passthroughs.
+---
 
-Client config:
+## Stdio MCP Server
 
-```json
-{ "command": "pnpm", "args": ["mcp"], "cwd": "/path/to/router" }
-```
-
-Env: `ROUTER_URL` (default `http://127.0.0.1:4500`),
-`ROUTER_TIMEOUT_MS` (default 90000).
-
-### Simulate example
-
-```json
-POST /api/routing/simulate
-{"resource": "llm:model:nemotron-3-super-120b", "capability": "llm.chat", "policy": "burn"}
-```
-
-Returns `eligible` (ranked, with `score`, `reason`, `details`) and `filtered`
-(routes excluded by hard eligibility, with reasons).
+`pnpm mcp` (`src/server/mcp.ts`) exposes `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`, and `chat` over stdio, forwarding every call to `ROUTER_URL` (default `http://127.0.0.1:4500`, `ROUTER_TIMEOUT_MS` default `90000`).

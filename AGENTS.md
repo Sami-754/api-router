@@ -641,9 +641,8 @@ Before making major architectural changes:
 1. read `AGENTS.md`
 2. read `STATE.md`
 3. read `ARCHITECTURE.md`
-4. read `TASKS.md`
-5. inspect existing implementation
-6. update `STATE.md` after meaningful work
+4. inspect existing implementation
+5. update `STATE.md` after meaningful work
 
 When completing a task:
 
