@@ -7,14 +7,17 @@ Self-hosted, quota-aware API router running on **Cloudflare Workers + Cloudflare
 ## Features
 
 - **OpenAI-compatible & multi-protocol LLM API**:
-  - `GET /v1/models` (routable models only) & `GET /v1/models/:id`
+  - `GET /v1/models` (routable provider-prefixed `provider/<model-id>` entries + `auto:free`) & `GET /v1/models/:id`
   - `POST /v1/chat/completions` (sync + SSE streaming, tool calls, `reasoning_content`, `response_format`, `stream_options.include_usage`)
   - `POST /v1/responses` (OpenAI Responses API + n8n v2 compatible, sync + SSE streaming including streamed `function_call` tool calls)
   - `POST /v1/messages` (Anthropic Messages API shim with `tool_use`/`tool_result` support, sync + SSE streaming)
 - **Exact provider control & smart auto-routing**:
+  - `"groq/openai/gpt-oss-20b"` — provider-prefixed model ID (matches `GET /v1/models`), pinned to `groq`
+  - `"groq::openai/gpt-oss-20b"` — explicit `::` provider pin (backwards-compatible)
   - `"openai/gpt-oss-20b"` — auto-route across eligible providers and keys
-  - `"groq::openai/gpt-oss-20b"` — pin to a specific provider (`::` preserves `/` in model IDs)
   - `"auto:free"` — virtual alias fanning out across enabled free-tier models
+- **Live catalog sync & blocklist filtering**:
+  - Fetches live `/models` from every enabled LLM provider (`POST /api/admin/sync-models` + daily cron), strips metadata-blocked/non-chat/paid-gated/outdated models and custom `blockPatterns`, populates `contextTokens`, and prunes retired models automatically.
 - **Adaptive quota, health & failover engine**:
   - Parses live `Retry-After` and `x-ratelimit-*` headers automatically (`source: "response_headers"`)
   - Persisted LRU key rotation across stateless Worker isolates (plus crypto-random burst tie-breaking)

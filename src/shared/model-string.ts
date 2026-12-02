@@ -44,6 +44,42 @@ export function toCanonicalId(logicalModel: string): string {
   return `llm:model:${logicalModel.toLowerCase()}`;
 }
 
+/**
+ * Format a provider-scoped model ID returned by `GET /v1/models` and
+ * `X-Router-Via`, e.g. `groq/openai/gpt-oss-20b` or `mistral/mistral-small-latest`.
+ * Avoids doubling the prefix when the upstream ID already begins with
+ * `${providerId}/` (e.g. `openrouter` + `openrouter/free` -> `openrouter/free`).
+ */
+export function formatProviderModelId(
+  providerId: string,
+  upstreamId: string,
+): string {
+  const prefix = providerId.trim().toLowerCase();
+  const upstream = upstreamId.trim();
+  if (!prefix) return upstream;
+  if (upstream.toLowerCase().startsWith(`${prefix}/`)) return upstream;
+  return `${prefix}/${upstream}`;
+}
+
+/**
+ * Split a `provider/<model-id>` string (without `::`) into its candidate
+ * provider prefix and remaining model ID. Callers must verify against the
+ * store that the prefix matches a mapped provider, since canonical upstream
+ * IDs can also contain `/` (e.g. `openai/gpt-oss-20b` served by `groq`).
+ */
+export function splitSlashProviderCandidate(
+  raw: string,
+): { provider: string; model: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("::")) return null;
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) return null;
+  const provider = trimmed.slice(0, slash).trim().toLowerCase();
+  const model = trimmed.slice(slash + 1).trim();
+  if (!provider || !model || !PROVIDER_PIN_RE.test(provider)) return null;
+  return { provider, model };
+}
+
 /** Extract routing hints from headers (preferred) or body.routing extension. */
 export function routingHintsFromHeaders(
   headers: Record<string, string | string[] | undefined>,

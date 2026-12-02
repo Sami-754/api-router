@@ -18,8 +18,8 @@ Cloudflare Worker base URL: `https://api-router.adnanahmedsami7.workers.dev` (lo
 
 ### `GET /v1/models` & `GET /v1/models/:id`
 
-- `GET /v1/models` — Lists routable LLM models (models with at least one enabled route on an enabled provider/account with an active credential): `{ object: "list", data: [{ id, object: "model", created, owned_by, capabilities }] }`.
-- `GET /v1/models/:id` — Resolves canonical IDs, upstream model aliases, or `provider::model` pins (`404` `model_not_found` if unmapped on the requested provider).
+- `GET /v1/models` — Lists routable provider-scoped LLM models (with at least one enabled route on an enabled provider/account with an active credential) using `provider/<model-id>` IDs (e.g. `groq/openai/gpt-oss-20b`, `mistral/mistral-small-latest`, `openrouter/free`) plus `auto:free` (`owned_by: "router"`): `{ object: "list", data: [{ id, object: "model", created, owned_by, capabilities }] }`.
+- `GET /v1/models/:id` — Resolves `provider/<model-id>` pins, `provider::model` pins, canonical IDs, or upstream model aliases (`404` `model_not_found` if unmapped on the requested provider).
 
 ### `POST /v1/chat/completions`
 
@@ -41,8 +41,9 @@ Standard OpenAI Chat Completions payload (supports `stream: true`, `stream_optio
 ```
 
 Model string forms:
+- `"groq/openai/gpt-oss-20b"` — provider-prefixed model ID (as returned by `GET /v1/models`), pinned to `groq`.
+- `"groq::openai/gpt-oss-20b"` — explicit `::` provider pin (preserves `/` in upstream model IDs).
 - `"openai/gpt-oss-20b"` — auto-route canonical model across eligible providers/keys.
-- `"groq::openai/gpt-oss-20b"` — pin to provider `groq` (`::` preserves `/` in model IDs).
 - `"auto:free"` — virtual alias fanning out across enabled free-tier mappings.
 
 Routing headers (body `routing` takes precedence): `X-Router-Provider`, `X-Router-Account`, `X-Router-Credential`, `X-Router-Policy`.
@@ -91,7 +92,7 @@ All admin routes require `ROUTER_API_KEY` and never return plaintext secrets.
 | `GET` | `/api/admin/requests` | Query request history (`?limit=1..200&status=success|error&provider=<id>`). |
 | `POST` | `/api/admin/simulate` | Dry-run candidate scoring & eligibility filter breakdown for `{ model?, resource?, capability?, policy?, provider?, account?, credential?, allowCrossProviderFallback?, requestedTokens?, estimatedCost? }`. |
 | `POST` | `/api/admin/import-json` | Validate `{ keys: [{ platform, key, label?, baseUrl?, models?, priority? }], discover? }`, encrypt with `MASTER_KEY`, upsert providers/accounts/keys/routes, refresh `auto:free`; returns redacted summary. |
-| `POST` | `/api/admin/sync-models` | Re-pull live `/models` across enabled providers and rebuild `auto:free`. Optional body `{ providers?: string[], skipProprietary?: boolean, freeOnlyProviders?: string[] }` preserves curated catalogs. |
+| `POST` | `/api/admin/sync-models` | Fetch live `/models` across every enabled LLM provider, filter out metadata-blocked (`active: false`, `access.available: false`, `completion_chat: false`, `mode != chat`, non-chat `supported_endpoint_types`, non-text `output_modalities`, `:batch` endpoints) and name-blocked/non-chat models, prune stale routes, and rebuild `auto:free`. Optional body `{ providers?: string[], skipProprietary?: boolean (default true), freeOnlyProviders?: string[] (default ["openrouter"]), blockPatterns?: string[] }`. |
 | `PATCH` | `/api/admin/providers/:id` | Update `displayName`, `baseUrl` (SSRF-validated), `enabled`, or `priority`. |
 | `PATCH` | `/api/admin/keys/:id` | Update credential `status` (`active`/`disabled`/`invalid`) or `label`. |
 | `DELETE` | `/api/admin/keys/:id` | Delete a credential (cascades quotas/health). |

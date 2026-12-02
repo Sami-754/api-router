@@ -56,7 +56,7 @@ export const LLM_PROVIDERS: Record<string, LlmProviderSpec> = {
     id: "cohere",
     displayName: "Cohere",
     baseUrl: "https://api.cohere.com/compatibility/v1",
-    discover: false,
+    discover: true,
   },
   custom: {
     id: "custom",
@@ -86,7 +86,7 @@ export const LLM_PROVIDERS: Record<string, LlmProviderSpec> = {
     id: "groq",
     displayName: "Groq",
     baseUrl: "https://api.groq.com/openai/v1",
-    discover: false,
+    discover: true,
     curated: CURATED_MODELS.groq,
   },
   huggingface: {
@@ -177,7 +177,7 @@ export const LLM_PROVIDERS: Record<string, LlmProviderSpec> = {
     id: "xkiro",
     displayName: "xKiro",
     baseUrl: "https://api.xkiro.com/v1",
-    discover: false,
+    discover: true,
     curated: CURATED_MODELS.xkiro,
   },
 };

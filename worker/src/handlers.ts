@@ -2,7 +2,10 @@
 // Reuses core Router, policies, quota engine, adapters, and Zod schemas.
 
 import { z } from "zod";
-import { syncProviderModels } from "../../src/catalog/models.js";
+import {
+  AUTO_FREE_RESOURCE_ID,
+  syncProviderModels,
+} from "../../src/catalog/models.js";
 import { RouterError } from "../../src/core/router.js";
 import type {
   NormalizedChatMessage,
@@ -11,8 +14,11 @@ import type {
   StreamChunk,
 } from "../../src/provider-sdk/types.js";
 import {
+  formatProviderModelId,
   parseModelString,
   routingHintsFromHeaders,
+  splitSlashProviderCandidate,
+  toCanonicalId,
 } from "../../src/shared/model-string.js";
 import { newId, nowIso } from "../../src/shared/redact.js";
 import {
@@ -33,7 +39,11 @@ import type {
   RoutingHint,
   RoutingPolicyName,
 } from "../../src/shared/types.js";
-import { createWorkerRouter, validateWorkerBaseUrl } from "./catalog.js";
+import {
+  EXTRA_HEADERS,
+  createWorkerRouter,
+  validateWorkerBaseUrl,
+} from "./catalog.js";
 import { maskSecretHint, requireMasterKey, verifyApiKey } from "./crypto.js";
 import { D1SnapshotStore, mapRequestLogRow } from "./d1-store.js";
 import type { WorkerEnv } from "./env.js";
@@ -159,6 +169,7 @@ const syncModelsSchema = z
     providers: z.array(z.string().min(1).max(64)).max(50).optional(),
     skipProprietary: z.boolean().optional(),
     freeOnlyProviders: z.array(z.string().min(1).max(64)).max(50).optional(),
+    blockPatterns: z.array(z.string().min(1).max(128)).max(200).optional(),
   })
   .optional();
 
@@ -284,7 +295,10 @@ function routerHeaders(outcome: {
   requestId: string;
 }): Record<string, string> {
   return {
-    "X-Router-Via": `${outcome.route.providerId}/${outcome.route.upstreamId}`,
+    "X-Router-Via": formatProviderModelId(
+      outcome.route.providerId,
+      outcome.route.upstreamId,
+    ),
     "X-Router-Policy": outcome.policy,
     "X-Router-Attempts": String(outcome.attempts),
     "X-Router-Request-ID": outcome.requestId,
@@ -880,8 +894,14 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       allowCrossProviderFallback: hint.allowCrossProviderFallback,
       persistRequestLogs: persistLogsEnabled(env),
     });
+    if (!hint.provider && store.resolvedExecution.providerPin) {
+      hint.provider = store.resolvedExecution.providerPin;
+    }
 
     const resource =
+      (store.resolvedExecution.resourceId
+        ? store.getResource(store.resolvedExecution.resourceId)
+        : undefined) ??
       store.getResource(model.canonicalResourceId) ??
       store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
@@ -1188,7 +1208,13 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       allowCrossProviderFallback: hint.allowCrossProviderFallback,
       persistRequestLogs: persistLogsEnabled(env),
     });
+    if (!hint.provider && store.resolvedExecution.providerPin) {
+      hint.provider = store.resolvedExecution.providerPin;
+    }
     const resource =
+      (store.resolvedExecution.resourceId
+        ? store.getResource(store.resolvedExecution.resourceId)
+        : undefined) ??
       store.getResource(model.canonicalResourceId) ??
       store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
@@ -1635,7 +1661,13 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       providerPin: hint.provider,
       persistRequestLogs: persistLogsEnabled(env),
     });
+    if (!hint.provider && store.resolvedExecution.providerPin) {
+      hint.provider = store.resolvedExecution.providerPin;
+    }
     const resource =
+      (store.resolvedExecution.resourceId
+        ? store.getResource(store.resolvedExecution.resourceId)
+        : undefined) ??
       store.getResource(model.canonicalResourceId) ??
       store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
@@ -2041,30 +2073,84 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
 
         // -------- Public OpenAI / Protocol / Tool Routes --------
         if (pathname === "/v1/models" && request.method === "GET") {
-          const rows = await env.DB.prepare(
-            `SELECT r.id, r.capabilities, r.created_at
-             FROM resources r
-             WHERE r.kind = 'llm_model'
-               AND EXISTS (
-                 SELECT 1
-                 FROM provider_resources pr
-                 INNER JOIN providers p ON p.id = pr.provider_id AND p.enabled = 1
-                 INNER JOIN accounts a ON a.provider_id = p.id AND a.enabled = 1
-                 INNER JOIN credentials c ON c.account_id = a.id AND c.status = 'active'
-                 WHERE pr.resource_id = r.id AND pr.enabled = 1
-               )
-             ORDER BY r.id`,
-          ).all<{ id: string; capabilities: string; created_at: string }>();
-          return json({
-            object: "list",
-            data: (rows.results ?? []).map((r) => ({
-              id: r.id.replace(/^llm:model:/, ""),
+          const [providerRows, autoFreeRows] = await env.DB.batch<
+            Record<string, unknown>
+          >([
+            env.DB.prepare(
+              `SELECT
+                 pr.provider_id,
+                 pr.upstream_id,
+                 pr.capabilities,
+                 MIN(pr.created_at) AS created_at
+               FROM provider_resources pr
+               INNER JOIN resources r ON r.id = pr.resource_id AND r.kind = 'llm_model'
+               INNER JOIN providers p ON p.id = pr.provider_id AND p.enabled = 1
+               WHERE pr.enabled = 1
+                 AND pr.resource_id != ?
+                 AND EXISTS (
+                   SELECT 1
+                   FROM accounts a
+                   INNER JOIN credentials c ON c.account_id = a.id AND c.status = 'active'
+                   WHERE a.provider_id = p.id AND a.enabled = 1
+                 )
+               GROUP BY pr.provider_id, pr.upstream_id
+               ORDER BY pr.provider_id ASC, pr.upstream_id ASC`,
+            ).bind(AUTO_FREE_RESOURCE_ID),
+            env.DB.prepare(
+              `SELECT r.id, r.capabilities, r.created_at
+               FROM resources r
+               WHERE r.id = ?
+                 AND EXISTS (
+                   SELECT 1
+                   FROM provider_resources pr
+                   INNER JOIN providers p ON p.id = pr.provider_id AND p.enabled = 1
+                   INNER JOIN accounts a ON a.provider_id = p.id AND a.enabled = 1
+                   INNER JOIN credentials c ON c.account_id = a.id AND c.status = 'active'
+                   WHERE pr.resource_id = r.id AND pr.enabled = 1
+                 )
+               LIMIT 1`,
+            ).bind(AUTO_FREE_RESOURCE_ID),
+          ]);
+
+          const seen = new Set<string>();
+          const data: Array<{
+            id: string;
+            object: "model";
+            created: number;
+            owned_by: string;
+            capabilities: unknown;
+          }> = [];
+
+          const autoRow = autoFreeRows?.results?.[0];
+          if (autoRow) {
+            seen.add("auto:free");
+            data.push({
+              id: "auto:free",
               object: "model",
-              created: toUnixSeconds(r.created_at),
+              created: toUnixSeconds(String(autoRow.created_at ?? "")),
               owned_by: "router",
-              capabilities: JSON.parse(r.capabilities || "[]"),
-            })),
-          });
+              capabilities: JSON.parse(
+                String(autoRow.capabilities ?? "[]") || "[]",
+              ),
+            });
+          }
+
+          for (const r of providerRows?.results ?? []) {
+            const providerId = String(r.provider_id);
+            const upstreamId = String(r.upstream_id);
+            const id = formatProviderModelId(providerId, upstreamId);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            data.push({
+              id,
+              object: "model",
+              created: toUnixSeconds(String(r.created_at ?? "")),
+              owned_by: providerId,
+              capabilities: JSON.parse(String(r.capabilities ?? "[]") || "[]"),
+            });
+          }
+
+          return json({ object: "list", data });
         }
 
         if (pathname.startsWith("/v1/models/") && request.method === "GET") {
@@ -2081,11 +2167,58 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
             });
           }
 
-          let row = await env.DB.prepare(
-            "SELECT id, capabilities, created_at FROM resources WHERE id = ? AND kind = 'llm_model'",
-          )
-            .bind(parsedModel.canonicalResourceId)
-            .first<{ id: string; capabilities: string; created_at: string }>();
+          let row: {
+            id: string;
+            capabilities: string;
+            created_at: string;
+          } | null = null;
+          let resolvedOwner: string | null = parsedModel.providerPin;
+
+          // Check `provider/<model-id>` slash-prefixed provider model ID first.
+          if (!parsedModel.providerPin) {
+            const slash = splitSlashProviderCandidate(parsedModel.logicalModel);
+            if (slash) {
+              const slashMatch = await env.DB.prepare(
+                `SELECT r.id, r.capabilities, r.created_at, pr.provider_id
+                 FROM provider_resources pr
+                 INNER JOIN resources r ON r.id = pr.resource_id AND r.kind = 'llm_model'
+                 WHERE pr.provider_id = ?
+                   AND pr.enabled = 1
+                   AND pr.resource_id != ?
+                   AND (LOWER(pr.upstream_id) = ? OR LOWER(pr.upstream_id) = ? OR pr.resource_id = ?)
+                 LIMIT 1`,
+              )
+                .bind(
+                  slash.provider,
+                  AUTO_FREE_RESOURCE_ID,
+                  slash.model.toLowerCase(),
+                  parsedModel.logicalModel.toLowerCase(),
+                  toCanonicalId(slash.model),
+                )
+                .first<{
+                  id: string;
+                  capabilities: string;
+                  created_at: string;
+                  provider_id: string;
+                }>();
+              if (slashMatch) {
+                row = slashMatch;
+                resolvedOwner = slashMatch.provider_id;
+              }
+            }
+          }
+
+          if (!row) {
+            row = await env.DB.prepare(
+              "SELECT id, capabilities, created_at FROM resources WHERE id = ? AND kind = 'llm_model'",
+            )
+              .bind(parsedModel.canonicalResourceId)
+              .first<{
+                id: string;
+                capabilities: string;
+                created_at: string;
+              }>();
+          }
 
           if (!row) {
             const prMatch = await env.DB.prepare(
@@ -2134,7 +2267,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
             id: rawModel,
             object: "model",
             created: toUnixSeconds(row.created_at),
-            owned_by: parsedModel.providerPin ?? "router",
+            owned_by: resolvedOwner ?? "router",
             capabilities: JSON.parse(row.capabilities || "[]"),
           });
         }
@@ -2242,9 +2375,11 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
             store,
             fetchImpl,
             decryptSecret: store.decryptSecret,
+            extraHeaders: EXTRA_HEADERS,
             providers: parsed.data?.providers,
-            skipProprietary: parsed.data?.skipProprietary,
-            freeOnlyProviders: parsed.data?.freeOnlyProviders,
+            skipProprietary: parsed.data?.skipProprietary ?? true,
+            freeOnlyProviders: parsed.data?.freeOnlyProviders ?? ["openrouter"],
+            blockPatterns: parsed.data?.blockPatterns,
           });
           await store.flush(env.DB);
           console.log(
@@ -2253,6 +2388,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               requestId,
               mapped: summary.mapped,
               pruned: summary.pruned,
+              filtered: summary.filtered,
               skipped: summary.skipped,
             }),
           );
@@ -2320,7 +2456,13 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               persistRequestLogs: false,
             },
           );
+          if (!hint.provider && store.resolvedExecution.providerPin) {
+            hint.provider = store.resolvedExecution.providerPin;
+          }
           const resolvedResource =
+            (store.resolvedExecution.resourceId
+              ? store.getResource(store.resolvedExecution.resourceId)
+              : undefined) ??
             store.getResource(resourceId) ??
             (logicalModel
               ? store.resolveResourceByModel(logicalModel, hint.provider)
@@ -2754,6 +2896,41 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
                 error: err instanceof Error ? err.message : String(err),
               }),
             );
+          }
+
+          if (env.MASTER_KEY) {
+            try {
+              const masterKey = requireMasterKey(env.MASTER_KEY);
+              const store = await D1SnapshotStore.loadAll(env.DB, {
+                masterKey,
+              });
+              const summary = await syncProviderModels({
+                store,
+                fetchImpl,
+                decryptSecret: store.decryptSecret,
+                extraHeaders: EXTRA_HEADERS,
+                perProviderKeys: 4,
+                skipProprietary: true,
+                freeOnlyProviders: ["openrouter"],
+              });
+              await store.flush(env.DB);
+              console.log(
+                JSON.stringify({
+                  event: "cron.sync_models",
+                  mapped: summary.mapped,
+                  pruned: summary.pruned,
+                  filtered: summary.filtered,
+                  skipped: summary.skipped,
+                }),
+              );
+            } catch (err) {
+              console.error(
+                JSON.stringify({
+                  event: "cron.sync_models_error",
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              );
+            }
           }
         })(),
       );

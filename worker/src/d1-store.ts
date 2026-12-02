@@ -15,6 +15,10 @@
 import { isFreeModel } from "../../src/catalog/models.js";
 import { isRateWindow, rateWindowStartMs } from "../../src/core/quota.js";
 import type { CreateCredentialInput, Store } from "../../src/core/store.js";
+import {
+  splitSlashProviderCandidate,
+  toCanonicalId,
+} from "../../src/shared/model-string.js";
 import { newId, nowIso } from "../../src/shared/redact.js";
 import type {
   Account,
@@ -240,6 +244,11 @@ export class D1SnapshotStore implements Store {
   private vault?: SecretVault;
   private ops: QueuedOp[] = [];
   private persistRequestLogs: boolean;
+  /** Result of model/provider resolution performed during `loadForExecution`. */
+  resolvedExecution: {
+    resourceId: string | null;
+    providerPin: string | null;
+  } = { resourceId: null, providerPin: null };
 
   constructor(opts: { persistRequestLogs?: boolean; masterKey?: string } = {}) {
     this.persistRequestLogs = opts.persistRequestLogs ?? true;
@@ -324,7 +333,8 @@ export class D1SnapshotStore implements Store {
     });
 
     // Batch 1: target resource, its provider_resources, providers (small table),
-    // and optional upstream_id fallback lookup.
+    // optional upstream_id fallback lookup, and optional `provider/<model-id>`
+    // slash-prefix provider match.
     const stmts1: D1PreparedStatement[] = [
       db.prepare("SELECT * FROM resources WHERE id = ?").bind(opts.resourceId),
       db
@@ -332,6 +342,11 @@ export class D1SnapshotStore implements Store {
         .bind(opts.resourceId),
       db.prepare("SELECT * FROM providers ORDER BY priority ASC, id ASC"),
     ];
+    let fallbackIdx = -1;
+    let slashIdx = -1;
+    const slashCandidate = opts.logicalModel
+      ? splitSlashProviderCandidate(opts.logicalModel)
+      : null;
     if (opts.logicalModel) {
       let lookupSql =
         "SELECT resource_id FROM provider_resources WHERE LOWER(upstream_id) = ?";
@@ -341,7 +356,36 @@ export class D1SnapshotStore implements Store {
         lookupParams.push(opts.providerPin.toLowerCase());
       }
       lookupSql += " ORDER BY enabled DESC LIMIT 1";
+      fallbackIdx = stmts1.length;
       stmts1.push(db.prepare(lookupSql).bind(...lookupParams));
+
+      if (
+        slashCandidate &&
+        (!opts.providerPin ||
+          opts.providerPin.toLowerCase() === slashCandidate.provider)
+      ) {
+        slashIdx = stmts1.length;
+        stmts1.push(
+          db
+            .prepare(
+              `SELECT resource_id, provider_id FROM provider_resources
+               WHERE provider_id = ?
+                 AND resource_id != 'llm:model:auto:free'
+                 AND (LOWER(upstream_id) = ? OR LOWER(upstream_id) = ? OR resource_id = ?)
+               ORDER BY enabled DESC,
+                 CASE WHEN LOWER(upstream_id) = ? THEN 0 WHEN LOWER(upstream_id) = ? THEN 1 ELSE 2 END
+               LIMIT 1`,
+            )
+            .bind(
+              slashCandidate.provider,
+              slashCandidate.model.toLowerCase(),
+              opts.logicalModel.toLowerCase(),
+              toCanonicalId(slashCandidate.model),
+              slashCandidate.model.toLowerCase(),
+              opts.logicalModel.toLowerCase(),
+            ),
+        );
+      }
     }
 
     const res1 = await db.batch<Record<string, unknown>>(stmts1);
@@ -358,9 +402,46 @@ export class D1SnapshotStore implements Store {
       store.providers.set(p.id, p);
     }
 
-    // Fallback upstream_id resolution when canonical id wasn't found directly.
-    if (store.resources.size === 0 && res1[3]?.results?.length) {
-      const fallbackId = String(res1[3].results[0]!.resource_id);
+    let effectiveResourceId: string | null = store.resources.has(
+      opts.resourceId,
+    )
+      ? opts.resourceId
+      : null;
+    let effectivePin: string | null = opts.providerPin?.toLowerCase() ?? null;
+
+    // Prefer `provider/<model-id>` match when the prefix is a registered provider
+    // that actually maps the requested model (e.g. `groq/openai/gpt-oss-20b` or `openrouter/free`).
+    const slashRow = slashIdx >= 0 ? res1[slashIdx]?.results?.[0] : undefined;
+    if (slashRow && slashCandidate) {
+      const matchedResourceId = String(slashRow.resource_id);
+      effectivePin = effectivePin ?? slashCandidate.provider;
+      effectiveResourceId = matchedResourceId;
+      if (!store.resources.has(matchedResourceId)) {
+        const [resRow, prRows] = await db.batch<Record<string, unknown>>([
+          db
+            .prepare("SELECT * FROM resources WHERE id = ?")
+            .bind(matchedResourceId),
+          db
+            .prepare("SELECT * FROM provider_resources WHERE resource_id = ?")
+            .bind(matchedResourceId),
+        ]);
+        for (const row of resRow?.results ?? []) {
+          const r = mapResource(row);
+          store.resources.set(r.id, r);
+        }
+        for (const row of prRows?.results ?? []) {
+          const pr = mapProviderResource(row);
+          store.providerResources.set(pr.id, pr);
+        }
+      }
+    } else if (
+      store.resources.size === 0 &&
+      fallbackIdx >= 0 &&
+      res1[fallbackIdx]?.results?.length
+    ) {
+      // Fallback upstream_id resolution when canonical id wasn't found directly.
+      const fallbackId = String(res1[fallbackIdx]!.results![0]!.resource_id);
+      effectiveResourceId = fallbackId;
       const [resRow, prRows] = await db.batch<Record<string, unknown>>([
         db.prepare("SELECT * FROM resources WHERE id = ?").bind(fallbackId),
         db
@@ -376,6 +457,11 @@ export class D1SnapshotStore implements Store {
         store.providerResources.set(pr.id, pr);
       }
     }
+
+    store.resolvedExecution = {
+      resourceId: effectiveResourceId,
+      providerPin: effectivePin,
+    };
 
     // Resolve aliasOf source provider_resources (e.g. llm:model:auto:free).
     const aliasSourceIds = new Set<string>();
@@ -414,10 +500,11 @@ export class D1SnapshotStore implements Store {
     for (const pr of store.providerResources.values()) {
       allResourceProviders.add(pr.providerId);
     }
-    const pin = opts.providerPin?.toLowerCase() ?? null;
     const candidateProviders =
-      pin && !opts.allowCrossProviderFallback && allResourceProviders.has(pin)
-        ? [pin]
+      effectivePin &&
+      !opts.allowCrossProviderFallback &&
+      allResourceProviders.has(effectivePin)
+        ? [effectivePin]
         : [...allResourceProviders];
 
     if (candidateProviders.length === 0) {

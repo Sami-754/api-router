@@ -747,4 +747,185 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
     expect(respSse).toContain("event: response.output_text.delta");
     expect(respSse).toContain("event: response.completed");
   });
+
+  it("exposes provider/<model-id> in /v1/models, routes slash-prefixed pins, and filters blocked live models on sync", async () => {
+    const upstreamCalls: Array<{ url: string; model?: string }> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === "https://api.groq.com/openai/v1/models") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "openai/gpt-oss-20b",
+                active: true,
+                output_modalities: ["text"],
+                context_window: 131072,
+              },
+              {
+                id: "allam-2-7b",
+                active: true,
+                output_modalities: ["text"],
+                context_window: 4096,
+              },
+              {
+                id: "canopylabs/orpheus-v1-english",
+                active: true,
+                output_modalities: ["speech"],
+              },
+              {
+                id: "meta-llama/llama-prompt-guard-2-86m",
+                active: true,
+                output_modalities: ["text"],
+              },
+              {
+                id: "custom-blocked-beta",
+                active: true,
+                output_modalities: ["text"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "https://openrouter.ai/api/v1/models") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "openrouter/free", context_length: 200000 },
+              { id: "google/gemma-4-26b-a4b-it:free", context_length: 262144 },
+              { id: "anthropic/claude-sonnet-5" },
+              { id: "openai/gpt-4o" },
+              { id: "qwen/qwen3.8-27b:batch", endpoints: ["/api/v1/batches"] },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
+      upstreamCalls.push({ url, model: parsedBody.model });
+      return new Response(
+        JSON.stringify({
+          id: "cmpl-prefixed",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: `from ${parsedBody.model}`,
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const h = createHarness(fetchMock);
+    await h.call("/api/admin/import-json", {
+      method: "POST",
+      body: JSON.stringify({
+        discover: false,
+        keys: [
+          {
+            platform: "groq",
+            key: "gsk-live-prefix-1",
+            label: "g1",
+            models: ["llama-3.1-8b-instant", "openai/gpt-oss-20b"],
+          },
+          {
+            platform: "openrouter",
+            key: "sk-or-live-prefix-1",
+            label: "or1",
+            models: ["openrouter/free"],
+          },
+        ],
+      }),
+    });
+
+    // Live sync fetches from each provider, removes blocked/non-chat/outdated/custom-matched models
+    const syncRes = await h.call("/api/admin/sync-models", {
+      method: "POST",
+      body: JSON.stringify({ blockPatterns: ["custom-blocked"] }),
+    });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as {
+      ok: boolean;
+      mapped: number;
+      pruned: number;
+      filtered: number;
+    };
+    expect(syncJson.ok).toBe(true);
+    expect(syncJson.mapped).toBe(4); // groq: 2, openrouter: 2 free
+    expect(syncJson.pruned).toBe(1); // groq: retired llama-3.1-8b-instant pruned
+    expect(syncJson.filtered).toBe(6); // groq: 3 blocked + openrouter: 3 blocked/paid
+
+    // GET /v1/models returns provider/<model-id> entries (+ auto:free)
+    const modelsRes = await h.call("/v1/models");
+    expect(modelsRes.status).toBe(200);
+    const modelsJson = (await modelsRes.json()) as {
+      data: Array<{ id: string; owned_by: string }>;
+    };
+    expect(modelsJson.data.map((m) => [m.id, m.owned_by])).toEqual([
+      ["auto:free", "router"],
+      ["groq/allam-2-7b", "groq"],
+      ["groq/openai/gpt-oss-20b", "groq"],
+      ["openrouter/google/gemma-4-26b-a4b-it:free", "openrouter"],
+      ["openrouter/free", "openrouter"],
+    ]);
+
+    // GET /v1/models/:id works with provider/<model-id>
+    const lookupGroq = await h.call("/v1/models/groq/openai/gpt-oss-20b");
+    expect(lookupGroq.status).toBe(200);
+    expect((await lookupGroq.json()) as { owned_by: string }).toMatchObject({
+      id: "groq/openai/gpt-oss-20b",
+      owned_by: "groq",
+    });
+
+    // POST /v1/chat/completions routes `groq/openai/gpt-oss-20b` directly to Groq
+    const chatRes = await h.call("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "groq/openai/gpt-oss-20b",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(chatRes.status).toBe(200);
+    expect(chatRes.headers.get("x-router-via")).toBe("groq/openai/gpt-oss-20b");
+    expect(upstreamCalls[0]).toEqual({
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      model: "openai/gpt-oss-20b",
+    });
+
+    // POST /v1/responses routes `openrouter/free` directly to OpenRouter without doubling prefix
+    const respRes = await h.call("/v1/responses", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "openrouter/free",
+        input: "hello",
+      }),
+    });
+    expect(respRes.status).toBe(200);
+    expect(respRes.headers.get("x-router-via")).toBe("openrouter/free");
+    expect(upstreamCalls[1]).toEqual({
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      model: "openrouter/free",
+    });
+
+    // POST /api/admin/simulate resolves `groq/allam-2-7b` and pins Groq
+    const simRes = await h.call("/api/admin/simulate", {
+      method: "POST",
+      body: JSON.stringify({ model: "groq/allam-2-7b" }),
+    });
+    expect(simRes.status).toBe(200);
+    const simJson = (await simRes.json()) as {
+      eligible: Array<{ provider: string; upstreamId: string }>;
+    };
+    expect(simJson.eligible[0]).toMatchObject({
+      provider: "groq",
+      upstreamId: "allam-2-7b",
+    });
+  });
 });

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   AUTO_FREE_RESOURCE_ID,
+  extractCatalogEntries,
+  isBlockedModel,
   isFreeModel,
   isProprietaryModel,
   refreshAutoFreeAlias,
@@ -26,9 +28,82 @@ describe("isFreeModel & isProprietaryModel", () => {
   });
   it("flags proprietary Claude/OpenAI models while keeping open-weight gpt-oss", () => {
     expect(isProprietaryModel("anthropic/claude-sonnet-4")).toBe(true);
+    expect(isProprietaryModel("~anthropic/claude-sonnet-latest")).toBe(true);
     expect(isProprietaryModel("openai/gpt-4o")).toBe(true);
     expect(isProprietaryModel("openai/gpt-oss-120b")).toBe(false);
     expect(isProprietaryModel("llama-3.3-70b-versatile")).toBe(false);
+  });
+
+  it("blocks non-chat / endpoint-blocked names while keeping vision-chat models", () => {
+    expect(isBlockedModel("canopylabs/orpheus-v1-english")).toBe(true);
+    expect(isBlockedModel("meta-llama/llama-prompt-guard-2-86m")).toBe(true);
+    expect(isBlockedModel("openai/gpt-oss-safeguard-20b")).toBe(true);
+    expect(isBlockedModel("agnes-video-2.5-flash")).toBe(true);
+    expect(isBlockedModel("antigravity-preview-latest")).toBe(true);
+    expect(isBlockedModel("genie-4")).toBe(true);
+    expect(isBlockedModel("gemini-3.8-live")).toBe(true);
+    expect(isBlockedModel("nano-banana-pro-preview")).toBe(true);
+    expect(isBlockedModel("lyria-3.5")).toBe(true);
+    expect(isBlockedModel("parse-v5.0")).toBe(true);
+    expect(isBlockedModel("BAAI/bge-m3")).toBe(true);
+    expect(isBlockedModel("aqa")).toBe(true);
+    expect(isBlockedModel("cohere/command-a-vision")).toBe(false);
+    expect(isBlockedModel("cohere/aya-vision-32b")).toBe(false);
+    expect(isBlockedModel("openai/gpt-oss-20b")).toBe(false);
+  });
+});
+
+describe("extractCatalogEntries metadata filtering", () => {
+  it("drops directly blocked, inactive, non-chat, and batch-only models from live metadata", () => {
+    const res = extractCatalogEntries(
+      "mixed",
+      {
+        data: [
+          // xKiro access.available=false
+          {
+            id: "deepseek/deepseek-v4-flash",
+            access: { available: false, reason: "payment_required" },
+          },
+          // xKiro access.available=true + context
+          {
+            id: "qwen/qwen3.8-max:free",
+            access: { available: true },
+            context_length: 131072,
+          },
+          // Mistral completion_chat=false
+          { id: "voxtral-mini-2602", capabilities: { completion_chat: false } },
+          // AnyAPI mode=decisions
+          { id: "respan/span-01-lite", mode: "decisions" },
+          // Agnes systemone / UnoRouter aihorde & embedding
+          { id: "agnes-sys1-1.0", supported_endpoint_types: ["systemone"] },
+          { id: "absolutereality:free", supported_endpoint_types: ["aihorde"] },
+          {
+            id: "bge-base-en-v1.5:free",
+            supported_endpoint_types: ["openai", "embedding"],
+          },
+          // Groq non-text output_modalities & active=false
+          { id: "whisper-large-v3", output_modalities: ["transcription"] },
+          { id: "retired-model", active: false },
+          // OpenRouter batch-only endpoint
+          { id: "qwen/qwen3.8-27b:batch", endpoints: ["/api/v1/batches"] },
+          // Good chat model
+          {
+            id: "openai/gpt-oss-20b",
+            active: true,
+            output_modalities: ["text"],
+            context_window: 131072,
+          },
+        ],
+      },
+      { blockPatterns: ["custom-blocked"] },
+    );
+
+    expect(res.rawCount).toBe(11);
+    expect(res.filteredOut).toBe(9);
+    expect(res.entries).toEqual([
+      { id: "qwen/qwen3.8-max:free", contextTokens: 131072 },
+      { id: "openai/gpt-oss-20b", contextTokens: 131072 },
+    ]);
   });
 });
 

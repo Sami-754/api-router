@@ -633,16 +633,17 @@ describe("SSRF guard, Worker security & admin endpoints", () => {
   it("accepts case-insensitive bearer auth, filters unroutable /v1/models, and supports provider/cooldown admin APIs", async () => {
     const { app, store } = await createTestSetup();
 
-    // Lowercase `bearer` scheme works per RFC 9110.
+    // Lowercase `bearer` scheme works per RFC 9110 and returns provider-prefixed model IDs.
     const models = await app.inject({
       method: "GET",
       url: "/v1/models",
       headers: { authorization: `bearer ${TEST_API_KEY}` },
     });
     expect(models.statusCode).toBe(200);
-    expect(models.json().data.map((m: { id: string }) => m.id)).toContain(
-      "nemotron-3-super-120b",
-    );
+    expect(models.json().data.map((m: { id: string }) => m.id)).toEqual([
+      "groq/nvidia/nemotron-3-super-120b",
+      "openrouter/nvidia/nemotron-3-super-120b",
+    ]);
 
     // Malformed URI encoding on /v1/models/:id returns 400 (not 500).
     const badUri = await app.inject({

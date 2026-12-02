@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseModelString, toCanonicalId } from "../src/shared/model-string.js";
+import {
+  formatProviderModelId,
+  parseModelString,
+  splitSlashProviderCandidate,
+  toCanonicalId,
+} from "../src/shared/model-string.js";
 
 describe("model string parsing", () => {
   it("parses canonical model for auto-routing", () => {
@@ -42,5 +47,30 @@ describe("model string parsing", () => {
     expect(toCanonicalId("Nemotron-3-Super-120B")).toBe(
       "llm:model:nemotron-3-super-120b",
     );
+  });
+
+  it("formats provider-prefixed model IDs without doubling matching prefixes", () => {
+    expect(formatProviderModelId("groq", "openai/gpt-oss-20b")).toBe(
+      "groq/openai/gpt-oss-20b",
+    );
+    expect(formatProviderModelId("mistral", "mistral-small-latest")).toBe(
+      "mistral/mistral-small-latest",
+    );
+    expect(formatProviderModelId("openrouter", "openrouter/free")).toBe(
+      "openrouter/free",
+    );
+  });
+
+  it("splits slash-prefixed provider candidates while ignoring :: pins", () => {
+    expect(splitSlashProviderCandidate("groq/openai/gpt-oss-20b")).toEqual({
+      provider: "groq",
+      model: "openai/gpt-oss-20b",
+    });
+    expect(splitSlashProviderCandidate("openrouter/free")).toEqual({
+      provider: "openrouter",
+      model: "free",
+    });
+    expect(splitSlashProviderCandidate("groq::openai/gpt-oss-20b")).toBeNull();
+    expect(splitSlashProviderCandidate("auto:free")).toBeNull();
   });
 });

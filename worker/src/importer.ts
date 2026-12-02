@@ -6,7 +6,9 @@
 import { z } from "zod";
 import {
   CURATED_MODELS,
-  SKIP_MODEL_RE,
+  type CatalogEntry,
+  extractCatalogEntries,
+  isBlockedModel,
   isFreeModel,
   refreshAutoFreeAlias,
 } from "../../src/catalog/models.js";
@@ -72,37 +74,22 @@ function slug(s: string): string {
   );
 }
 
-function extractModelIds(providerId: string, data: unknown): string[] {
-  const rawList =
-    (data as { data?: unknown; models?: unknown } | null)?.data ??
-    (data as { data?: unknown; models?: unknown } | null)?.models;
-  if (!Array.isArray(rawList)) return [];
-  let ids = rawList
-    .map((m) => {
-      if (!m || typeof m !== "object") return "";
-      const item = m as { id?: unknown; name?: unknown };
-      if (typeof item.id === "string") return item.id.trim();
-      if (typeof item.name === "string") return item.name.trim();
-      return "";
-    })
-    .filter(Boolean);
-  if (providerId === "google") {
-    ids = ids.map((id) => id.replace(/^models\//, ""));
-  }
-  return [...new Set(ids)].filter((id) => !SKIP_MODEL_RE.test(id));
-}
-
 async function discoverProviderModels(
   spec: LlmProviderSpec,
   baseUrl: string,
   keys: string[],
   fetchImpl: typeof fetch,
-): Promise<{ ids: string[]; verified: boolean }> {
+): Promise<{ entries: CatalogEntry[]; verified: boolean }> {
   if (!spec.discover && spec.curated) {
-    return { ids: spec.curated, verified: false };
+    return {
+      entries: spec.curated
+        .filter((id) => !isBlockedModel(id))
+        .map((id) => ({ id })),
+      verified: false,
+    };
   }
   if (spec.id === "cloudflare") {
-    for (const k of keys.slice(0, 2)) {
+    for (const k of keys.slice(0, 3)) {
       const sep = k.indexOf(":");
       if (sep === -1) continue;
       const acct = k.slice(0, sep);
@@ -125,32 +112,39 @@ async function discoverProviderModels(
               .map((m) => String(m.name ?? ""))
               .filter(Boolean),
           ),
-        ].filter((id) => !SKIP_MODEL_RE.test(id));
-        if (ids.length) return { ids, verified: true };
+        ].filter((id) => !isBlockedModel(id));
+        if (ids.length) {
+          return { entries: ids.map((id) => ({ id })), verified: true };
+        }
       } catch {
         /* try next key */
       }
     }
     return {
-      ids: ["@cf/meta/llama-3.2-1b-instruct", "@cf/moonshotai/kimi-k2.6"],
+      entries: [
+        { id: "@cf/meta/llama-3.2-1b-instruct" },
+        { id: "@cf/moonshotai/kimi-k2.6" },
+      ],
       verified: false,
     };
   }
-  for (const k of keys.slice(0, 2)) {
+  for (const k of keys.slice(0, 5)) {
     try {
       const res = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/models`, {
         headers: { Authorization: `Bearer ${k}`, ...(spec.headers ?? {}) },
         signal: AbortSignal.timeout(8_000),
       });
       if (!res.ok) continue;
-      const ids = extractModelIds(spec.id, await res.json());
-      if (ids.length) return { ids, verified: true };
+      const { entries } = extractCatalogEntries(spec.id, await res.json());
+      if (entries.length) return { entries, verified: true };
     } catch {
       /* try next key */
     }
   }
-  const fallback = spec.curated ?? CURATED_MODELS[spec.id] ?? [];
-  return { ids: fallback, verified: false };
+  const fallback = (spec.curated ?? CURATED_MODELS[spec.id] ?? []).filter(
+    (id) => !isBlockedModel(id),
+  );
+  return { entries: fallback.map((id) => ({ id })), verified: false };
 }
 
 export async function importKeysIntoStore(opts: {
@@ -300,12 +294,12 @@ export async function importKeysIntoStore(opts: {
 
     const explicitModels = [
       ...new Set(entries.flatMap((e) => e.models ?? [])),
-    ].filter((id) => !SKIP_MODEL_RE.test(id));
+    ].filter((id) => !isBlockedModel(id));
 
-    let ids: string[] = [];
+    let catalogEntries: CatalogEntry[] = [];
     let verified = false;
     if (explicitModels.length > 0) {
-      ids = explicitModels;
+      catalogEntries = explicitModels.map((id) => ({ id }));
     } else if (shouldDiscover && baseUrl) {
       const res = await discoverProviderModels(
         { ...spec, id: providerId },
@@ -313,13 +307,16 @@ export async function importKeysIntoStore(opts: {
         entries.map((e) => e.key),
         fetchImpl,
       );
-      ids = res.ids;
+      catalogEntries = res.entries;
       verified = res.verified;
     } else {
-      ids = spec.curated ?? CURATED_MODELS[providerId] ?? [];
+      catalogEntries = (spec.curated ?? CURATED_MODELS[providerId] ?? [])
+        .filter((id) => !isBlockedModel(id))
+        .map((id) => ({ id }));
     }
 
-    for (const upstreamId of ids) {
+    for (const entry of catalogEntries) {
+      const upstreamId = entry.id;
       const free = isFreeModel(upstreamId);
       const canonical = `llm:model:${upstreamId.toLowerCase()}`;
       if (!store.getResource(canonical)) {
@@ -328,6 +325,7 @@ export async function importKeysIntoStore(opts: {
           kind: "llm_model",
           displayName: upstreamId,
           capabilities: ["llm.chat", "llm.tools"],
+          contextTokens: entry.contextTokens ?? null,
           metadata: { discoveredFrom: providerId, free },
         });
       }
@@ -338,7 +336,9 @@ export async function importKeysIntoStore(opts: {
       if (
         !existingPr ||
         existingPr.upstreamId !== upstreamId ||
-        !existingPr.enabled
+        !existingPr.enabled ||
+        (entry.contextTokens &&
+          existingPr.contextTokens !== entry.contextTokens)
       ) {
         store.upsertProviderResource({
           id: existingPr?.id,
@@ -346,6 +346,8 @@ export async function importKeysIntoStore(opts: {
           providerId,
           upstreamId,
           capabilities: ["llm.chat", "llm.tools"],
+          contextTokens:
+            entry.contextTokens ?? existingPr?.contextTokens ?? null,
           enabled: true,
           metadata: {
             free,
@@ -361,7 +363,7 @@ export async function importKeysIntoStore(opts: {
       kind: "llm",
       keysAdded: added,
       keysSkipped: skipped,
-      modelsMapped: ids.length,
+      modelsMapped: catalogEntries.length,
       discoveredLive: verified,
       keyHints: hints,
     });
