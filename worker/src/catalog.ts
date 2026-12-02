@@ -1,13 +1,10 @@
 // Provider catalog, SSRF validation, and Router construction for Workers.
 
 import { OpenAICompatibleAdapter } from "../../src/adapters/openai-compatible.js";
+import { CURATED_MODELS } from "../../src/catalog/models.js";
+import { TOOL_PROVIDERS, createToolAdapter } from "../../src/catalog/tools.js";
 import { Router } from "../../src/core/router.js";
 import { ProviderRegistry } from "../../src/provider-sdk/registry.js";
-import { CURATED_MODELS } from "../../src/server/free-models.js";
-import {
-  TOOL_PROVIDERS,
-  createToolAdapter,
-} from "../../src/server/tool-catalog.js";
 import type { RoutingPolicyName } from "../../src/shared/types.js";
 import type { D1SnapshotStore } from "./d1-store.js";
 
@@ -185,8 +182,60 @@ export const LLM_PROVIDERS: Record<string, LlmProviderSpec> = {
   },
 };
 
-const PRIVATE_IPV4_RE =
-  /^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+function isNonGlobalIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast & reserved/broadcast
+  return false;
+}
+
+function isNonGlobalIpv6(host: string): boolean {
+  // Only evaluate IPv6 rules on actual IPv6 addresses (always contain `:`).
+  if (!host.includes(":")) return false;
+  const lower = host.toLowerCase();
+  if (
+    lower === "::" ||
+    lower === "::1" ||
+    /^0(:0)*:0$/.test(lower) ||
+    /^0(:0)*:1$/.test(lower)
+  ) {
+    return true;
+  }
+  // Block all IPv4-mapped / IPv4-compatible IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:7f00:1).
+  if (
+    lower.startsWith("::ffff:") ||
+    /^0(:0)*:ffff:/.test(lower) ||
+    /^::\d+\.\d+\.\d+\.\d+$/.test(lower)
+  ) {
+    return true;
+  }
+  const firstGroup = lower.split(":")[0] ?? "";
+  // Unique local fc00::/7 (fc00..fdff), link-local fe80::/10 (fe80..febf), multicast ff00::/8.
+  if (
+    /^f[cd][0-9a-f]{2}$/.test(firstGroup) ||
+    /^fe[89ab][0-9a-f]$/.test(firstGroup) ||
+    /^ff[0-9a-f]{2}$/.test(firstGroup)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** Strict HTTPS + non-private-IP SSRF guard for custom Worker endpoints. */
 export function validateWorkerBaseUrl(raw: string): URL {
@@ -202,17 +251,19 @@ export function validateWorkerBaseUrl(raw: string): URL {
   if (u.username || u.password) {
     throw new Error("base URL must not contain credentials");
   }
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = u.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
+    !host ||
     host === "localhost" ||
-    host === "::1" ||
-    host === "::" ||
+    host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    PRIVATE_IPV4_RE.test(host) ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    host.startsWith("fe80")
+    host.endsWith(".home.arpa") ||
+    isNonGlobalIpv4(host) ||
+    isNonGlobalIpv6(host)
   ) {
     throw new Error("base URL host is not allowed");
   }
@@ -224,6 +275,8 @@ export function createWorkerRouter(
   opts: {
     defaultPolicy?: RoutingPolicyName;
     timeoutMs?: number;
+    perAttemptTimeoutMs?: number;
+    statelessRotation?: boolean;
     fetchImpl?: typeof fetch;
   } = {},
 ): Router {
@@ -265,8 +318,10 @@ export function createWorkerRouter(
     defaultPolicy: opts.defaultPolicy ?? "auto",
     maxAttempts: 64,
     timeoutMs: opts.timeoutMs ?? 55_000,
+    perAttemptTimeoutMs: opts.perAttemptTimeoutMs,
+    statelessRotation: opts.statelessRotation ?? true,
     fetchImpl: opts.fetchImpl,
     defaultBaseUrls: baseUrls,
-    decryptSecret: store.getDecryptedSecret,
+    decryptSecret: store.decryptSecret,
   });
 }

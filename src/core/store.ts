@@ -13,9 +13,8 @@ import type {
   UsageEvent,
 } from "../shared/types.js";
 
-// Storage abstraction. The SQLite implementation is the local prototype;
-// migrating to PostgreSQL means implementing this interface with pg —
-// callers must not import better-sqlite3 directly.
+// Storage abstraction implemented by Cloudflare D1 (`worker/src/d1-store.ts`).
+// Keeps core routing, scoring, and quota logic completely decoupled from SQL/D1.
 
 export interface CreateCredentialInput {
   id?: string;

@@ -1,31 +1,25 @@
 # STATE.md
 
-## Current Status (2026-12-01)
+## Current Status (2026-12-02)
 
-### Cloudflare Worker + D1 (Live)
+### Cloudflare Worker + D1 (Live & Cloudflare-Only Repo)
 
-- **Endpoint:** `https://api-router.adnanahmedsami7.workers.dev` (cron `17 3 * * *` prunes `usage_events` >32d and `request_logs` >30d)
+- **Endpoint:** `https://api-router.adnanahmedsami7.workers.dev` (Version `ce0feb0d-a29c-4f2a-ae07-7bb1a429aed1`, 74.67 KiB gzip, 12 ms startup, Smart Placement enabled, cron `17 3 * * *` prunes `usage_events` >32d, `request_logs` >30d, and expired `response_headers` quota snapshots)
 - **Remote D1:** `api-router` (`cf9e030b-784e-452e-831a-811bcfaadf0a`, APAC, migration `worker/migrations/0001_init.sql` applied)
-- **Secrets:** `MASTER_KEY` and `ROUTER_API_KEY` uploaded via `wrangler secret bulk` (local copy in gitignored `worker/.dev.vars`)
-- **OpenAI / n8n compatibility:** `GET /v1/models` (with `created`), `GET /v1/models/:id`, path normalization (duplicate/trailing slashes and `/v1`-less OpenAI aliases), permissive nullable `POST /v1/chat/completions` (`response_format`, penalties, `seed`, `reasoning_effort`, `stream_options.include_usage`, `developer` role, text-part array flattening), and full `POST /v1/responses` (`instructions`, item arrays, tool translation, `event: response.*` SSE).
+- **Secrets:** `MASTER_KEY` and `ROUTER_API_KEY` declared via `secrets.required` in `worker/wrangler.jsonc` and uploaded via `wrangler secret bulk` (local copy in gitignored `worker/.dev.vars`)
+- **Repository cleanup (2026-12-02):** Removed legacy PC-era Fastify server (`src/server/`), local SQLite store (`src/db/`), React/Vite local dashboard (`web/`), systemd unit (`deploy/`), `worker/scripts/sync-from-db.ts`, `tsconfig.build.json`, `.env.example`, and 19 unused PC packages. Relocated shared catalog modules to `src/catalog/` and stdio MCP forwarder to `src/mcp.ts` (`pnpm mcp`). Unified credential encryption on pure WebCrypto (`src/shared/crypto.ts`, zero `node:crypto`).
+- **Router capability & audit upgrades (2026-12-02):**
+  - **Scoped D1 reads + lazy decryption + atomic health upserts:** `D1SnapshotStore.loadForExecution()` fetches only candidate providers' rows, skips `usage_events` entirely when no active rate/renewable windows exist, decrypts only the selected key on demand via a request-scoped `SecretVault`, and uses atomic SQL health increments/merges across concurrent isolates.
+  - **Live rate-header learning & Retry-After:** Parses `Retry-After` and `x-ratelimit-*` headers (including Groq Go-style durations) on both 200 and error responses, applies exact cooldowns, records `source: "response_headers"` windows that auto-expire after `resetAt`, and adds bounded exponential backoff on consecutive outages.
+  - **Stateless LRU key rotation & provider diversity:** Persisted `lastSuccessAt` LRU rotation + crypto-random burst tie-breaking + Beta-smoothed reliability `(s+4)/(n+5)` + provider latency baseline. Outages (5xx/timeout/network) demote the failing upstream behind alternate providers (capped at 2 retries per upstream); 404 (`unsupported`) and `context_limit` skip duplicate keys of the same `(provider, upstreamId)` and fail over to other providers/models. Per-attempt timeout cap (20s when fallbacks remain) prevents one hung upstream from starving the 55s budget.
+  - **Real `cheap` policy & cost-fit scoring:** `cheap` prefers free-tier routes first, then lower `costPer1M`; `burn`/`auto`/`preserve` weight `estimatedCost` token fit.
+  - **Protocol & tool upgrades:** Streamed `function_call` tool calls on `POST /v1/responses`, `reasoning_content` pass-through (sync + SSE), `stream_options` 400 retry fallback, Anthropic `/v1/messages` tool calling (`tool_use`/`tool_result`, sync + SSE), `recencyDays`/`onlyMainContent` + extract auth/429 failover on tool adapters, and client-disconnect tracking that avoids penalizing healthy upstreams.
+  - **Security & Admin API:** Fixed SSRF guard (`::ffff:` IPv4-mapped IPv6, `localhost.`, `*.localhost`, RFC 6890 ranges, removed `fc`/`fd` public-domain false positives), stream-bounded JSON body size limit (`413`), case-insensitive `Bearer` auth, routable-only `GET /v1/models`, and added `POST /api/admin/simulate`, `GET /api/admin/requests`, `PATCH /api/admin/providers/:id`, `POST /api/admin/keys/:id/clear-cooldown`, `POST /api/admin/cooldowns/clear`, and safe filter options on `POST /api/admin/sync-models`.
 - **Synced catalog:**
-  - **12 active providers, 244 accounts, 245 encrypted credentials** (`agnes`, `anyapi`, `cohere`, `google`, `groq`, `mistral`, `ollama`, `openrouter`, `requesty`, `sealion`, `unorouter`, `xkiro`; `lan-ollama` skipped as LAN-only, `nara` skipped with 0 creds)
-  - **822 canonical models (`850` non-alias routes)** after pruning 476 proprietary Claude/Anthropic & OpenAI routes (kept open-weight `gpt-oss`) and trimming `openrouter` to `openrouter/free` only.
-  - Note: do not run `POST /api/admin/sync-models` on the Worker if you want to preserve the curated/trimmed model list.
-  - Tool adapters (`exa`, `tavily`, `firecrawl`, `zenrows`) are deployed and ready for keys via `pnpm cf:sync-keys`.
-
-### Local Node Server + Dashboard
-
-- **Service:** Local systemd daemon removed (2026-12-01); Cloudflare Worker is the active deployment. Local server can still be run on demand (`pnpm dev` or `pnpm build && pnpm start` on `http://127.0.0.1:4500`, React dashboard at `/dashboard`).
-- **MCP server:** stdio wrapper via `pnpm mcp` (`src/server/mcp.ts`), supports `ROUTER_API_KEY` bearer auth (env or `worker/.dev.vars`) for forwarding directly to the Cloudflare Worker.
-- **Shell note:** if `NODE_ENV=production` is set in the environment, use `pnpm install --prod=false` to install devDependencies.
+  - **12 active providers, 244 accounts, 245 encrypted credentials**, **822 routable canonical models** (pruned proprietary Claude/OpenAI routes, kept open-weight `gpt-oss`, OpenRouter trimmed to `openrouter/free`). Tool adapters (`exa`, `tavily`, `firecrawl`, `zenrows`) deployed and ready via `pnpm cf:sync-keys`.
 
 ### Verification
 
-- `pnpm typecheck`, `pnpm lint`, `pnpm format:check`: clean across `src/`, `web/`, and `worker/`.
-- `vitest run`: **17/17 test files, 138/138 tests passing** (including `worker/test/worker.test.ts` and `tests/mcp.test.ts`).
-- Live Worker verified: `/healthz`, `/v1/models`, `/v1/models/:id`, `/v1/chat/completions` (sync + SSE), `/v1/responses` (sync + SSE), `openrouter/free`, and automatic multi-key failover.
-
-### Documentation Layout
-
-Consolidated from 15 markdown files down to 5 current docs: `README.md`, `ARCHITECTURE.md`, `docs/api.md`, `STATE.md`, and `AGENTS.md`.
+- `pnpm cf:types`, `pnpm typecheck`, `pnpm lint`, `pnpm format:check`: clean across `src/`, `tests/`, and `worker/`.
+- `pnpm test`: **14/14 test files, 134/134 tests passing** (all core/adapter/MCP suites migrated to run directly against the Cloudflare Worker handler + `D1SnapshotStore`).
+- Live Worker verified (`2026-12-02`): `/healthz`, `/v1/models` (822 models), `/api/admin/simulate`, `/api/admin/requests`, `/v1/chat/completions` (`groq::openai/gpt-oss-20b` + `openrouter/free`), streaming `/v1/responses`, fast single-attempt 404 upstream skip, and live Groq `x-ratelimit-*` header learning surfaced immediately in `burn` simulation.

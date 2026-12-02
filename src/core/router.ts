@@ -1,4 +1,4 @@
-import { decryptSecret } from "../shared/crypto.js";
+import { decryptSecretAsync } from "../shared/crypto.js";
 import { newId, redactSecrets } from "../shared/redact.js";
 import type {
   Capability,
@@ -13,6 +13,7 @@ import type {
   NormalizedRequest,
   NormalizedResponse,
   ProviderError,
+  QuotaSnapshot,
   ResolvedRoute,
   StreamChunk,
 } from "../provider-sdk/types.js";
@@ -29,11 +30,22 @@ export interface RouterOptions {
   maxAttempts?: number;
   /** Total execution budget across fallback attempts, including response-body reads. */
   timeoutMs?: number;
+  /**
+   * Optional per-attempt timeout cap when fallback candidates remain, so a
+   * single hung upstream cannot consume the whole router budget.
+   */
+  perAttemptTimeoutMs?: number;
+  /**
+   * When true (stateless edge runtimes like Cloudflare Workers), break ties
+   * among equally-fresh untouched keys with a crypto-random offset so bursts
+   * do not thundering-herd key #1.
+   */
+  statelessRotation?: boolean;
   fetchImpl?: typeof fetch;
   /** Resolve provider base URL: provider record baseUrl or adapter default. */
   defaultBaseUrls?: Record<string, string>;
-  /** Optional custom decryptor (e.g. WebCrypto cache in Workers). */
-  decryptSecret?: (encrypted: string) => string;
+  /** Lazy secret decryptor (sync or async, e.g. WebCrypto on Workers). */
+  decryptSecret?: (encrypted: string) => string | Promise<string>;
 }
 
 export interface EligibilityResult {
@@ -80,6 +92,8 @@ export interface StreamOutcome {
     fullText: string;
     usage: StreamChunk["usage"];
     aborted: boolean;
+    /** True when the client disconnected (does not penalize upstream health). */
+    clientAborted?: boolean;
     error?: string;
   }) => void;
   /** Immediately cancels the upstream stream reader when the client disconnects. */
@@ -109,12 +123,35 @@ export class RouterError extends Error {
   }
 }
 
-/** Failures of the request itself. Another key on the same provider will not fix these. */
-const STOP_FAILOVER: ReadonlySet<ProviderErrorClass> = new Set([
-  "bad_request",
+/** Provider/model-specific request incompatibilities: skip other keys of the
+ * same (providerId, upstreamId), but still fail over to OTHER providers/models. */
+const SKIP_UPSTREAM_FAILOVER: ReadonlySet<ProviderErrorClass> = new Set([
   "unsupported",
   "context_limit",
 ]);
+
+/** Outage classes where another provider/model should be tried immediately
+ * instead of walking 30+ keys of the same failing upstream. */
+const UPSTREAM_OUTAGE_CLASSES: ReadonlySet<ProviderErrorClass> = new Set([
+  "provider_unavailable",
+  "timeout",
+  "network",
+]);
+
+const MAX_OUTAGE_RETRIES_PER_UPSTREAM = 2;
+
+function upstreamKeyOf(
+  route: Pick<Route, "providerId" | "upstreamId">,
+): string {
+  return `${route.providerId}\u0000${route.upstreamId}`;
+}
+
+function cryptoRandomInt(maxExclusive: number): number {
+  if (maxExclusive <= 1) return 0;
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0]! % maxExclusive;
+}
 
 export class Router {
   private store: Store;
@@ -122,9 +159,11 @@ export class Router {
   private defaultPolicy: RoutingPolicyName;
   private maxAttempts: number;
   private timeoutMs: number;
+  private perAttemptTimeoutMs?: number;
+  private statelessRotation: boolean;
   private fetchImpl?: typeof fetch;
   private defaultBaseUrls: Record<string, string>;
-  private decryptFn: (encrypted: string) => string;
+  private decryptFn: (encrypted: string) => string | Promise<string>;
   /** Next start slot for equal-scored credentials of each provider. */
   private keyCursor = new Map<string, number>();
 
@@ -132,12 +171,24 @@ export class Router {
     this.store = opts.store;
     this.registry = opts.registry;
     this.defaultPolicy = opts.defaultPolicy ?? "auto";
-    // Large enough to walk a real key pool (Mistral has 35 keys in the import).
+    // Large enough to walk a real key pool (Mistral has 35 keys in production).
     this.maxAttempts = opts.maxAttempts ?? 64;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
+    this.perAttemptTimeoutMs = opts.perAttemptTimeoutMs;
+    this.statelessRotation = opts.statelessRotation ?? false;
     this.fetchImpl = opts.fetchImpl;
     this.defaultBaseUrls = opts.defaultBaseUrls ?? {};
-    this.decryptFn = opts.decryptSecret ?? decryptSecret;
+    this.decryptFn =
+      opts.decryptSecret ??
+      ((encrypted) =>
+        decryptSecretAsync(
+          encrypted,
+          (
+            globalThis as unknown as {
+              process?: { env?: Record<string, string | undefined> };
+            }
+          ).process?.env?.MASTER_KEY ?? "",
+        ));
   }
 
   resolvePolicy(hint?: RoutingHint): RoutingPolicyName {
@@ -155,7 +206,119 @@ export class Router {
     return this.defaultPolicy;
   }
 
-  /** Phase 1+2: expand candidates, then apply hard eligibility filters. */
+  /** Check hard eligibility for a single route (never mixed with preference scoring). */
+  private checkRouteEligibility(
+    route: Route,
+    resourceId: string,
+    capability: Capability,
+    hint: RoutingHint | undefined,
+    requestedTokens: number | null | undefined,
+    nowMs: number,
+  ):
+    | {
+        ok: true;
+        qv: ReturnType<typeof quotaViewForRoute>;
+        health: ReturnType<Store["getHealth"]>;
+      }
+    | { ok: false; reason: string } {
+    const providerPin = hint?.provider?.toLowerCase() ?? null;
+    const accountPin = hint?.account ?? null;
+    const credentialPin = hint?.credential ?? null;
+    const allowCross = hint?.allowCrossProviderFallback ?? false;
+
+    if (providerPin && route.providerId !== providerPin && !allowCross) {
+      return { ok: false, reason: `pinned to provider ${providerPin}` };
+    }
+    if (accountPin && route.accountId !== accountPin) {
+      return { ok: false, reason: `pinned to account ${accountPin}` };
+    }
+    if (credentialPin && route.credentialId !== credentialPin) {
+      return { ok: false, reason: `pinned to credential` };
+    }
+    if (!route.providerEnabled) {
+      return { ok: false, reason: "provider disabled" };
+    }
+    if (!route.accountEnabled) {
+      return { ok: false, reason: "account disabled" };
+    }
+    if (route.credentialStatus !== "active") {
+      return { ok: false, reason: `credential ${route.credentialStatus}` };
+    }
+    if (!route.providerResourceEnabled) {
+      return { ok: false, reason: "provider resource disabled" };
+    }
+    if (!route.capabilities.includes(capability)) {
+      return { ok: false, reason: `capability ${capability} unsupported` };
+    }
+    const adapter = this.registry.get(route.providerId);
+    if (!adapter) {
+      return {
+        ok: false,
+        reason: `no adapter for provider ${route.providerId}`,
+      };
+    }
+    if (!adapter.capabilities().some((c) => c.capability === capability)) {
+      return {
+        ok: false,
+        reason: `adapter capability ${capability} unsupported`,
+      };
+    }
+    if (requestedTokens != null) {
+      const pr = this.store.getProviderResource(route.providerResourceId);
+      const ctx =
+        pr?.contextTokens ?? this.store.getResource(resourceId)?.contextTokens;
+      if (ctx != null && requestedTokens > ctx) {
+        return {
+          ok: false,
+          reason: `request needs ~${requestedTokens} tokens, route allows ${ctx}`,
+        };
+      }
+    }
+    // Whole-key cooldown (rate_limit, quota_exhausted, auth).
+    const keyCooldown = this.store.keyCooldownUntil(route.credentialId, nowMs);
+    if (keyCooldown) {
+      return {
+        ok: false,
+        reason: `key cooldown until ${keyCooldown.until} (${keyCooldown.errorClass})`,
+      };
+    }
+    // Per-model cooldown (upstream 5xx, timeout, network, 404).
+    const health = this.store.getHealth(
+      route.credentialId,
+      route.providerResourceId,
+    );
+    if (health?.cooldownUntil && Date.parse(health.cooldownUntil) > nowMs) {
+      return {
+        ok: false,
+        reason: `cooldown until ${health.cooldownUntil} (${health.lastErrorClass ?? "error"})`,
+      };
+    }
+    // Hard static / response-header quota exhaustion.
+    const qv = quotaViewForRoute(this.store, route, nowMs);
+    if (qv.exhausted) {
+      return {
+        ok: false,
+        reason: `quota exhausted: ${qv.exhaustedReasons.join("; ")}`,
+      };
+    }
+    // Live rate windows (per minute/hour/day): enforced from usage_events.
+    const blown = rateChecksFor(
+      this.store,
+      route.credentialId,
+      route.providerResourceId,
+      nowMs,
+    ).filter((c) => c.remaining <= 0);
+    if (blown.length > 0) {
+      return {
+        ok: false,
+        reason: `rate limit: ${blown.map((c) => `${c.window.metric} ${c.used}/${c.window.limitValue} per ${c.window.windowKind}`).join("; ")}`,
+      };
+    }
+
+    return { ok: true, qv, health };
+  }
+
+  /** Phase 1+2: expand candidates, then apply hard eligibility filters and score. */
   candidates(
     resourceId: string,
     capability: Capability,
@@ -171,136 +334,49 @@ export class Router {
     const filtered: Array<{ route: Route; reason: string }> = [];
     const policy = this.resolvePolicy(hint);
 
-    const providerPin = hint?.provider?.toLowerCase() ?? null;
-    const accountPin = hint?.account ?? null;
-    const credentialPin = hint?.credential ?? null;
-    const allowCross = hint?.allowCrossProviderFallback ?? false;
+    const passed: Array<{
+      route: Route;
+      qv: ReturnType<typeof quotaViewForRoute>;
+      health: ReturnType<Store["getHealth"]>;
+    }> = [];
 
     for (const route of routes) {
-      // Cross-provider opt-in admits fallback candidates; orderAttempts()
-      // keeps the explicitly pinned provider first.
-      if (providerPin && route.providerId !== providerPin && !allowCross) {
-        filtered.push({ route, reason: `pinned to provider ${providerPin}` });
-        continue;
-      }
-      if (accountPin && route.accountId !== accountPin) {
-        filtered.push({ route, reason: `pinned to account ${accountPin}` });
-        continue;
-      }
-      if (credentialPin && route.credentialId !== credentialPin) {
-        filtered.push({ route, reason: `pinned to credential` });
-        continue;
-      }
-      if (!route.providerEnabled) {
-        filtered.push({ route, reason: "provider disabled" });
-        continue;
-      }
-      if (!route.accountEnabled) {
-        filtered.push({ route, reason: "account disabled" });
-        continue;
-      }
-      if (route.credentialStatus !== "active") {
-        filtered.push({
-          route,
-          reason: `credential ${route.credentialStatus}`,
-        });
-        continue;
-      }
-      if (!route.providerResourceEnabled) {
-        filtered.push({ route, reason: "provider resource disabled" });
-        continue;
-      }
-      if (!route.capabilities.includes(capability)) {
-        filtered.push({
-          route,
-          reason: `capability ${capability} unsupported`,
-        });
-        continue;
-      }
-      const adapter = this.registry.get(route.providerId);
-      if (!adapter) {
-        filtered.push({
-          route,
-          reason: `no adapter for provider ${route.providerId}`,
-        });
-        continue;
-      }
-      if (!adapter.capabilities().some((c) => c.capability === capability)) {
-        filtered.push({
-          route,
-          reason: `adapter capability ${capability} unsupported`,
-        });
-        continue;
-      }
-      // Context / capability constraints.
-      if (requestedTokens != null) {
-        const pr = this.store.getProviderResource(route.providerResourceId);
-        const ctx =
-          pr?.contextTokens ??
-          this.store.getResource(resourceId)?.contextTokens;
-        if (ctx != null && requestedTokens > ctx) {
-          filtered.push({
-            route,
-            reason: `request needs ~${requestedTokens} tokens, route allows ${ctx}`,
-          });
-          continue;
-        }
-      }
-      // A rate limit, quota hit, or auth failure cools the whole API key down,
-      // so the next request skips it for every model on that provider.
-      const keyCooldown = this.store.keyCooldownUntil(
-        route.credentialId,
+      const check = this.checkRouteEligibility(
+        route,
+        resourceId,
+        capability,
+        hint,
+        requestedTokens,
         nowMs,
       );
-      if (keyCooldown) {
-        filtered.push({
-          route,
-          reason: `key cooldown until ${keyCooldown.until} (${keyCooldown.errorClass})`,
-        });
+      if (!check.ok) {
+        filtered.push({ route, reason: check.reason });
         continue;
       }
-      // Per-model cooldown (upstream 5xx, timeout, network).
-      const health = this.store.getHealth(
-        route.credentialId,
-        route.providerResourceId,
-      );
-      if (health?.cooldownUntil && Date.parse(health.cooldownUntil) > nowMs) {
-        filtered.push({
-          route,
-          reason: `cooldown until ${health.cooldownUntil} (${health.lastErrorClass ?? "error"})`,
-        });
-        continue;
-      }
-      // Hard quota exhaustion (static windows).
-      const qv = quotaViewForRoute(this.store, route, nowMs);
-      if (qv.exhausted) {
-        filtered.push({
-          route,
-          reason: `quota exhausted: ${qv.exhaustedReasons.join("; ")}`,
-        });
-        continue;
-      }
-      // Live rate windows (per minute/hour/day): enforced from usage_events
-      // so they reset automatically when the window rolls.
-      const blown = rateChecksFor(
-        this.store,
-        route.credentialId,
-        route.providerResourceId,
-        nowMs,
-      ).filter((c) => c.remaining <= 0);
-      if (blown.length > 0) {
-        filtered.push({
-          route,
-          reason: `rate limit: ${blown.map((c) => `${c.window.metric} ${c.used}/${c.window.limitValue} per ${c.window.windowKind}`).join("; ")}`,
-        });
-        continue;
-      }
-      // Phase 3: policy scoring.
-      const quotas = qv.windows;
+      passed.push({ route, qv: check.qv, health: check.health });
+    }
+
+    // Compute provider+upstream latency baseline across healthy candidates so
+    // untouched keys on a fast provider aren't scored slower than warm keys.
+    const latAgg = new Map<string, { sum: number; count: number }>();
+    for (const p of passed) {
+      const ema = p.health?.latencyEmaMs;
+      if (ema == null) continue;
+      const key = upstreamKeyOf(p.route);
+      const entry = latAgg.get(key) ?? { sum: 0, count: 0 };
+      entry.sum += ema;
+      entry.count += 1;
+      latAgg.set(key, entry);
+    }
+
+    for (const { route, qv, health } of passed) {
+      const agg = latAgg.get(upstreamKeyOf(route));
+      const providerLatencyEmaMs = agg ? agg.sum / agg.count : null;
       const { score, reason, details } = scoreRoute(policy, {
         route,
-        quotas,
+        quotas: qv.windows,
         health: health ?? undefined,
+        providerLatencyEmaMs,
         estimatedCost: hint?.estimatedCost ?? null,
         nowMs,
       });
@@ -309,6 +385,19 @@ export class Router {
 
     eligible.sort((a, b) => b.score - a.score);
     return { eligible, filtered };
+  }
+
+  /** Effective timeout for a single attempt (caps early attempts when fallbacks exist). */
+  private attemptTimeoutMs(
+    started: number,
+    hasFallbacksRemaining: boolean,
+  ): number {
+    const remainingMs = Math.max(1, this.timeoutMs - (Date.now() - started));
+    if (!hasFallbacksRemaining) return remainingMs;
+    const cap =
+      this.perAttemptTimeoutMs ??
+      (this.timeoutMs >= 30_000 ? Math.min(20_000, this.timeoutMs) : undefined);
+    return cap ? Math.max(1, Math.min(remainingMs, cap)) : remainingMs;
   }
 
   /** Phase 4–6: execute best route, fallback on retryable failures, account everything. */
@@ -328,66 +417,25 @@ export class Router {
     );
 
     if (eligible.length === 0) {
-      const reason = filtered.length
-        ? `no eligible routes: ${filtered[0].reason}${filtered.length > 1 ? ` (+${filtered.length - 1} more)` : ""}`
-        : `unknown resource or no routes configured for ${opts.resourceId}`;
-      // Rate/quota/cooldown pressure is a 429 even for pinned requests;
-      // only genuinely-missing routes are 404.
-      const pressured = filtered.some((f) =>
-        /quota|rate limit|exhausted|cooldown/i.test(f.reason),
-      );
-      const statusCode = pressured
-        ? 429
-        : providerPin && filtered.length
-          ? 404
-          : filtered.length
-            ? 503
-            : 404;
-      const code =
-        statusCode === 404
-          ? "route_not_found"
-          : statusCode === 429
-            ? "rate_limited"
-            : "no_eligible_routes";
-      this.store.appendRequestLog({
-        id: requestId,
-        requestedResourceId: opts.resourceId,
-        requestedCapability: opts.capability,
-        providerPin: opts.hint?.provider ?? null,
-        accountPin: opts.hint?.account ?? null,
-        credentialPin: opts.hint?.credential ?? null,
+      throw this.noRouteError(
+        opts,
+        providerPin,
+        filtered,
+        requestId,
+        started,
         policy,
-        attempts: 0,
-        status: "error",
-        errorClass:
-          statusCode === 404
-            ? "unsupported"
-            : statusCode === 429
-              ? "rate_limit"
-              : "provider_unavailable",
-        errorMessage: reason,
-        latencyMs: Date.now() - started,
-      });
-      throw new RouterError(reason, {
-        statusCode,
-        code,
-        errorClass:
-          statusCode === 404
-            ? "unsupported"
-            : statusCode === 429
-              ? "rate_limit"
-              : "provider_unavailable",
-      });
+      );
     }
 
-    // Same-score keys of one provider take turns. On failure, walk the rest.
-    const queue = this.orderAttempts(eligible, providerPin);
+    const queue = this.orderAttempts(eligible, providerPin, policy);
     const budget = credentialPinned
       ? 1
       : Math.min(queue.length, this.maxAttempts);
     let attempts = 0;
     let lastError: RouterError | null = null;
     const tried = new Set<string>();
+    const skippedUpstreams = new Set<string>();
+    const outageCounts = new Map<string, number>();
 
     while (queue.length > 0 && attempts < budget) {
       const remainingMs = this.timeoutMs - (Date.now() - started);
@@ -401,35 +449,43 @@ export class Router {
         break;
       }
       const candidate = queue.shift()!;
+      const uKey = upstreamKeyOf(candidate.route);
       if (tried.has(candidate.route.routeId)) continue;
+      if (skippedUpstreams.has(uKey)) continue;
+      if ((outageCounts.get(uKey) ?? 0) >= MAX_OUTAGE_RETRIES_PER_UPSTREAM) {
+        continue;
+      }
       if (
-        !this.candidates(
+        !this.checkRouteEligibility(
+          candidate.route,
           opts.resourceId,
           opts.capability,
           opts.hint,
           opts.requestedTokens,
           Date.now(),
-          candidate.route.routeId,
-        ).eligible.some((c) => c.route.routeId === candidate.route.routeId)
-      )
+        ).ok
+      ) {
         continue;
-      // Provider-pinned requests stay within the pinned provider unless
-      // the caller explicitly opts into cross-provider fallback.
+      }
       if (
         providerPin &&
         !allowCross &&
         candidate.route.providerId !== providerPin
-      )
+      ) {
         continue;
+      }
       tried.add(candidate.route.routeId);
       attempts += 1;
 
-      const resolved = this.resolveRoute(candidate.route);
+      const resolved = await this.resolveRoute(candidate.route);
       const adapter = this.registry.require(resolved.providerId);
+      const hasMoreCandidates =
+        attempts < budget &&
+        queue.some((c) => !skippedUpstreams.has(upstreamKeyOf(c.route)));
       const ctx: AdapterContext = {
         requestId,
         baseUrl: resolved.effectiveBaseUrl,
-        timeoutMs: Math.max(1, this.timeoutMs - (Date.now() - started)),
+        timeoutMs: this.attemptTimeoutMs(started, hasMoreCandidates),
         deadlineAt: started + this.timeoutMs,
         fetchImpl: this.fetchImpl,
       };
@@ -442,6 +498,12 @@ export class Router {
           resolved.providerResourceId,
           latencyMs,
         );
+        if (response.kind === "llm.chat" && response.body.quotaSnapshots) {
+          this.recordObservedQuotas(
+            resolved.credentialId,
+            response.body.quotaSnapshots,
+          );
+        }
         this.accountUsage(requestId, resolved, response);
 
         const usage = extractUsage(response);
@@ -480,8 +542,6 @@ export class Router {
           ...rawError,
           message: redactSecrets(rawError.message, [resolved.credentialSecret]),
         };
-        // noteAttemptFailure() records the failure (and retires the
-        // key on 401) — do not also call recordFailure() here.
         this.noteAttemptFailure(
           resolved.credentialId,
           resolved.providerResourceId,
@@ -506,14 +566,18 @@ export class Router {
           started,
         );
 
-        // A bad request, unknown model, or context overflow will fail the same
-        // way on every key. Limits, auth, and upstream errors try the next key.
         if (
-          credentialPinned ||
-          STOP_FAILOVER.has(classified.errorClass) ||
-          (!classified.retryable && classified.errorClass !== "auth")
-        )
+          this.handleFailoverDecision(
+            classified,
+            credentialPinned,
+            uKey,
+            queue,
+            skippedUpstreams,
+            outageCounts,
+          )
+        ) {
           break;
+        }
       }
     }
 
@@ -557,11 +621,13 @@ export class Router {
       );
     }
 
-    const queue = this.orderAttempts(eligible, providerPin);
+    const queue = this.orderAttempts(eligible, providerPin, policy);
     const budget = credentialPinned
       ? 1
       : Math.min(queue.length, this.maxAttempts);
     const tried = new Set<string>();
+    const skippedUpstreams = new Set<string>();
+    const outageCounts = new Map<string, number>();
     let attempts = 0;
     let lastError: RouterError | null = null;
 
@@ -577,28 +643,35 @@ export class Router {
         break;
       }
       const candidate = queue.shift()!;
+      const uKey = upstreamKeyOf(candidate.route);
       if (tried.has(candidate.route.routeId)) continue;
+      if (skippedUpstreams.has(uKey)) continue;
+      if ((outageCounts.get(uKey) ?? 0) >= MAX_OUTAGE_RETRIES_PER_UPSTREAM) {
+        continue;
+      }
       if (
-        !this.candidates(
+        !this.checkRouteEligibility(
+          candidate.route,
           opts.resourceId,
           opts.capability,
           opts.hint,
           opts.requestedTokens,
           Date.now(),
-          candidate.route.routeId,
-        ).eligible.some((c) => c.route.routeId === candidate.route.routeId)
-      )
+        ).ok
+      ) {
         continue;
+      }
       if (
         providerPin &&
         !allowCross &&
         candidate.route.providerId !== providerPin
-      )
+      ) {
         continue;
+      }
       tried.add(candidate.route.routeId);
       attempts += 1;
 
-      const resolved = this.resolveRoute(candidate.route);
+      const resolved = await this.resolveRoute(candidate.route);
       const adapter = this.registry.require(resolved.providerId);
       if (!adapter.executeStream) {
         lastError = new RouterError(
@@ -621,6 +694,7 @@ export class Router {
           lastError.message,
           started,
         );
+        skippedUpstreams.add(uKey);
         continue;
       }
       const ctx: AdapterContext = {
@@ -649,6 +723,12 @@ export class Router {
             },
           );
         const firstChunk = first.value;
+        if (firstChunk.quotaSnapshots) {
+          this.recordObservedQuotas(
+            resolved.credentialId,
+            firstChunk.quotaSnapshots,
+          );
+        }
         const rest: AsyncIterable<StreamChunk> = {
           [Symbol.asyncIterator]: async function* () {
             yield firstChunk;
@@ -660,10 +740,13 @@ export class Router {
           fullText: string;
           usage: StreamChunk["usage"];
           aborted: boolean;
+          clientAborted?: boolean;
           error?: string;
         }) => {
           const latencyMs = Date.now() - opStart;
-          if (info.aborted || info.error) {
+          if (info.clientAborted) {
+            // Client disconnected — do not penalize a healthy upstream key.
+          } else if (info.aborted || info.error) {
             this.store.recordFailure(
               resolved.credentialId,
               resolved.providerResourceId,
@@ -687,8 +770,6 @@ export class Router {
             totalTokens: promptEst + completionEst,
           };
           try {
-            // Mirror accountUsage()'s metric set so streams and
-            // non-streams account identically.
             const record = (
               metric: QuotaWindow["metric"],
               quantity: number,
@@ -714,6 +795,9 @@ export class Router {
           } catch {
             /* accounting never breaks the path */
           }
+          const failed = Boolean(
+            info.aborted || info.clientAborted || info.error,
+          );
           this.store.appendRequestLog({
             id: `${requestId}:stream`,
             requestedResourceId: opts.resourceId,
@@ -728,12 +812,17 @@ export class Router {
             selectedUpstreamId: resolved.upstreamId,
             selectionReason: candidateReason,
             attempts,
-            status: info.aborted || info.error ? "error" : "success",
-            errorClass:
-              info.aborted || info.error ? "provider_unavailable" : null,
+            status: failed ? "error" : "success",
+            errorClass: info.clientAborted
+              ? "network"
+              : failed
+                ? "provider_unavailable"
+                : null,
             errorMessage: info.error
               ? redactSecrets(info.error, [resolved.credentialSecret])
-              : null,
+              : info.clientAborted
+                ? "client disconnected"
+                : null,
             latencyMs: Date.now() - started,
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
@@ -770,8 +859,6 @@ export class Router {
           errorClass: classified.errorClass,
           attempts,
         });
-        // Failed attempts before the first chunk are logged like the
-        // non-stream path — otherwise they never appear in /api/requests.
         this.logAttemptFailure(
           requestId,
           opts,
@@ -784,17 +871,75 @@ export class Router {
           started,
         );
         if (
-          credentialPinned ||
-          STOP_FAILOVER.has(classified.errorClass) ||
-          (!classified.retryable && classified.errorClass !== "auth")
-        )
+          this.handleFailoverDecision(
+            classified,
+            credentialPinned,
+            uKey,
+            queue,
+            skippedUpstreams,
+            outageCounts,
+          )
+        ) {
           break;
+        }
       }
     }
     throw (
       lastError ??
       this.noRouteError(opts, providerPin, filtered, requestId, started, policy)
     );
+  }
+
+  /**
+   * Decide whether failover should stop (`true`) or continue (`false`),
+   * updating `skippedUpstreams`, `outageCounts`, and demoting failing upstreams
+   * behind alternative providers/models when an outage occurs.
+   */
+  private handleFailoverDecision(
+    classified: ProviderError,
+    credentialPinned: boolean,
+    uKey: string,
+    queue: ScoredCandidate[],
+    skippedUpstreams: Set<string>,
+    outageCounts: Map<string, number>,
+  ): boolean {
+    if (credentialPinned) return true;
+
+    // Client-side malformed request: stop immediately (no retry spray).
+    if (classified.errorClass === "bad_request") return true;
+
+    // Model missing (404) or context overflow on this upstream: skip remaining
+    // keys for this exact (provider, upstreamId), but keep failing over to
+    // OTHER providers or other models in an alias pool like `auto:free`.
+    if (SKIP_UPSTREAM_FAILOVER.has(classified.errorClass)) {
+      skippedUpstreams.add(uKey);
+      const hasAlternativeUpstream = queue.some(
+        (c) => !skippedUpstreams.has(upstreamKeyOf(c.route)),
+      );
+      return !hasAlternativeUpstream;
+    }
+
+    // Non-retryable non-auth errors (e.g. HTTP 418) stop immediately.
+    if (!classified.retryable && classified.errorClass !== "auth") return true;
+
+    // Provider/model outages (5xx, timeout, network): demote remaining keys of
+    // the same (provider, upstreamId) behind alternative providers/models so
+    // failover jumps immediately instead of walking 30+ keys of a dead upstream.
+    if (UPSTREAM_OUTAGE_CLASSES.has(classified.errorClass)) {
+      outageCounts.set(uKey, (outageCounts.get(uKey) ?? 0) + 1);
+      const others: ScoredCandidate[] = [];
+      const same: ScoredCandidate[] = [];
+      for (const c of queue) {
+        if (upstreamKeyOf(c.route) === uKey) same.push(c);
+        else others.push(c);
+      }
+      if (others.length > 0 && same.length > 0) {
+        queue.length = 0;
+        queue.push(...others, ...same);
+      }
+    }
+
+    return false;
   }
 
   private noRouteError(
@@ -889,12 +1034,15 @@ export class Router {
   }
 
   /**
-   * Preserve score order. Rotate only equal-scored routes within a provider.
-   * A provider pin takes precedence even when cross-provider fallback is allowed.
+   * Preserve score order. Rotate equal/near-tied routes within the same
+   * (provider, upstreamId) by persisted LRU `lastSuccessAt` (oldest/unused first)
+   * with in-process cursor (or crypto-random offset on stateless Workers) for
+   * identically-aged keys. Explicit provider pins stay first.
    */
   private orderAttempts(
     eligible: ScoredCandidate[],
     providerPin: string | null,
+    policy: RoutingPolicyName,
   ): ScoredCandidate[] {
     if (eligible.length <= 1) return eligible;
     const out = [...eligible].sort((a, b) => {
@@ -903,48 +1051,108 @@ export class Router {
         Number(a.route.providerId === providerPin);
       return pinOrder || b.score - a.score;
     });
-    const groups = new Map<string, number[]>();
-    out.forEach((c, i) => {
-      const key = `${c.route.providerId}:${c.score}`;
-      const positions = groups.get(key) ?? [];
-      positions.push(i);
-      groups.set(key, positions);
-    });
+
+    const tieEps = policy === "auto" ? 0.015 : 1e-6;
+    const lastUsedOf = (c: ScoredCandidate): string =>
+      this.store.getHealth(c.route.credentialId, c.route.providerResourceId)
+        ?.lastSuccessAt ?? "";
+
+    // Group contiguous or same-band positions belonging to the same provider+upstream.
+    const groups: number[][] = [];
+    const visited = new Set<number>();
+    for (let i = 0; i < out.length; i++) {
+      if (visited.has(i)) continue;
+      const base = out[i]!;
+      const uKey = upstreamKeyOf(base.route);
+      const positions = [i];
+      visited.add(i);
+      for (let j = i + 1; j < out.length; j++) {
+        if (visited.has(j)) continue;
+        const cand = out[j]!;
+        if (
+          upstreamKeyOf(cand.route) === uKey &&
+          Math.abs(base.score - cand.score) <= tieEps
+        ) {
+          positions.push(j);
+          visited.add(j);
+        }
+      }
+      if (positions.length >= 2) groups.push(positions);
+    }
+
     const cursors = new Map<string, number>();
-    for (const positions of groups.values()) {
-      if (positions.length < 2) continue;
-      const ordered = positions
-        .map((i) => out[i])
-        .sort(
-          (a, b) =>
-            a.route.credentialId.localeCompare(b.route.credentialId) ||
-            a.route.routeId.localeCompare(b.route.routeId),
-        );
-      const providerId = ordered[0].route.providerId;
-      const cursor =
-        cursors.get(providerId) ?? this.keyCursor.get(providerId) ?? 0;
-      const start = cursor % ordered.length;
-      cursors.set(providerId, cursor);
-      positions.forEach((pos, i) => {
-        out[pos] = ordered[(start + i) % ordered.length];
+    for (const positions of groups) {
+      const items = positions.map((i) => out[i]!);
+      // Partition by lastSuccessAt (empty string = never used -> comes first),
+      // then sort deterministically inside each bucket and rotate ties.
+      const buckets = new Map<string, ScoredCandidate[]>();
+      for (const item of items) {
+        const ts = lastUsedOf(item);
+        const list = buckets.get(ts) ?? [];
+        list.push(item);
+        buckets.set(ts, list);
+      }
+      const sortedTimestamps = [...buckets.keys()].sort((a, b) =>
+        a.localeCompare(b),
+      );
+      const providerId = items[0]!.route.providerId;
+      const ordered: ScoredCandidate[] = [];
+
+      for (const ts of sortedTimestamps) {
+        const bucket = buckets
+          .get(ts)!
+          .sort(
+            (a, b) =>
+              a.route.credentialId.localeCompare(b.route.credentialId) ||
+              a.route.routeId.localeCompare(b.route.routeId),
+          );
+        if (bucket.length < 2) {
+          ordered.push(...bucket);
+          continue;
+        }
+        let start: number;
+        if (this.statelessRotation) {
+          start = cryptoRandomInt(bucket.length);
+        } else {
+          const cursor =
+            cursors.get(providerId) ?? this.keyCursor.get(providerId) ?? 0;
+          cursors.set(providerId, cursor);
+          start = cursor % bucket.length;
+        }
+        for (let k = 0; k < bucket.length; k++) {
+          ordered.push(bucket[(start + k) % bucket.length]!);
+        }
+      }
+
+      positions.forEach((pos, idx) => {
+        out[pos] = ordered[idx]!;
       });
     }
-    for (const [providerId, cursor] of cursors)
+
+    for (const [providerId, cursor] of cursors) {
       this.keyCursor.set(providerId, cursor + 1);
+    }
     return out;
   }
 
-  /** Record the failure. A 401 retires the key; other key errors only cool it down. */
+  /** Record the failure + Retry-After + any observed response-header quotas. */
   private noteAttemptFailure(
     credentialId: string,
     providerResourceId: string,
     classified: ProviderError,
   ): void {
+    const cooldownMs =
+      classified.retryAfterMs ??
+      (classified.errorClass === "unsupported" ? 5 * 60_000 : 0);
     this.store.recordFailure(
       credentialId,
       providerResourceId,
       classified.errorClass,
+      cooldownMs,
     );
+    if (classified.quotaSnapshots?.length) {
+      this.recordObservedQuotas(credentialId, classified.quotaSnapshots);
+    }
     if (classified.errorClass === "auth" && classified.statusCode === 401) {
       try {
         this.store.markCredentialValidated(credentialId, false);
@@ -954,8 +1162,37 @@ export class Router {
     }
   }
 
-  /** Decrypt credential secret and attach the effective base URL. Secret never touches logs. */
-  private resolveRoute(route: Route): ResolvedRoute {
+  /** Upsert live rate-limit windows learned from upstream response headers. */
+  private recordObservedQuotas(
+    credentialId: string,
+    snapshots: QuotaSnapshot[],
+  ): void {
+    try {
+      for (const snap of snapshots) {
+        if (!(snap.limitValue > 0)) continue;
+        this.store.recordQuotaObservation({
+          id: `hdr:${credentialId}:${snap.metric}`,
+          credentialId,
+          providerResourceId: null,
+          metric: snap.metric,
+          limitValue: snap.limitValue,
+          usedValue: snap.usedValue,
+          remainingValue: snap.remainingValue ?? null,
+          windowKind: snap.windowKind,
+          windowSeconds: snap.windowSeconds ?? null,
+          resetAt: snap.resetAt ?? null,
+          hard: true,
+          source: "response_headers",
+          confidence: 1,
+        });
+      }
+    } catch {
+      /* header quota observation never breaks the response path */
+    }
+  }
+
+  /** Lazily decrypt credential secret and attach the effective base URL. */
+  private async resolveRoute(route: Route): Promise<ResolvedRoute> {
     const cred = this.store.getCredential(route.credentialId);
     if (!cred)
       throw new RouterError(`credential not found: ${route.credentialId}`, {
@@ -975,7 +1212,7 @@ export class Router {
     }
     return {
       ...route,
-      credentialSecret: this.decryptFn(cred.secretEncrypted),
+      credentialSecret: await this.decryptFn(cred.secretEncrypted),
       effectiveBaseUrl,
     };
   }
@@ -987,7 +1224,6 @@ export class Router {
   ): void {
     const usage = extractUsage(response);
     try {
-      // Tool accounting drives the live rate windows (searches/pages/crawl_units).
       const toolMetric = toolQuotaMetric(response);
       if (toolMetric) {
         this.store.recordUsage({

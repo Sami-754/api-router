@@ -3,6 +3,7 @@ import {
   networkError,
   timeoutError,
 } from "../provider-sdk/error-classify.js";
+import { parseRateLimitHeaders } from "../provider-sdk/rate-headers.js";
 import type {
   AdapterContext,
   CredentialValidationResult,
@@ -18,10 +19,8 @@ import type { Capability, QuotaMetric } from "../shared/types.js";
 // Plug-and-play tool adapter factory.
 //
 // A new tool provider = one file that calls `defineToolAdapter()` with a
-// `handlers` entry per capability it supports, plus one registration line in
-// `src/server/boot.ts` and provider/account/credential/mapping rows. No core,
-// routing, quota, or route-file edits. Unlisted capabilities are simply
-// ineligible at route-expansion time (no mapping → no route).
+// `handlers` entry per capability it supports, plus one registration entry in
+// `src/catalog/tools.ts`. No core, routing, quota, or handler edits needed.
 //
 // Reference shapes (verified against live docs 2026-09-29):
 //   Exa      base https://api.exa.ai      auth x-api-key header (Bearer also works)
@@ -114,7 +113,7 @@ async function requestWithTimeout(
 function toProviderError(
   status: number,
   text: string,
-  url: string,
+  headers: Headers,
 ): ProviderError {
   let code: string | undefined;
   try {
@@ -126,7 +125,10 @@ function toProviderError(
   } catch {
     code = undefined;
   }
-  const err = classifyHttpStatus(status, `${text} ${url}`, code);
+  const err = classifyHttpStatus(status, text, code);
+  const rate = parseRateLimitHeaders(headers);
+  if (rate.retryAfterMs !== undefined) err.retryAfterMs = rate.retryAfterMs;
+  if (rate.quotaSnapshots.length > 0) err.quotaSnapshots = rate.quotaSnapshots;
   return err;
 }
 
@@ -204,7 +206,7 @@ export function defineToolAdapter(opts: ToolAdapterOptions): ProviderAdapter {
       }
       const text = await res.text();
       if (!res.ok) {
-        const classified = toProviderError(res.status, text, url);
+        const classified = toProviderError(res.status, text, res.headers);
         throw Object.assign(new Error(classified.message), {
           providerError: classified,
         });

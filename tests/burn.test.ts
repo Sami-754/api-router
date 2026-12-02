@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createTestSetup } from "./helpers.js";
-import { encryptSecret } from "../src/shared/crypto.js";
+import { createTestSetup, testEncrypt } from "./helpers.js";
 
 function isoPlus(days: number): string {
   return new Date(Date.now() + days * 86_400_000).toISOString();
 }
 
-// TASKS.md scenario:
+// Scenario:
 //   A = 93% remaining, reset 3d
 //   B = 15% remaining, reset 10d
 //   C = 40% remaining, reset 18d
@@ -17,19 +16,19 @@ describe("burn policy", () => {
     store.createCredential({
       id: "cred-a",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("a"),
+      secretEncrypted: await testEncrypt("a"),
       status: "active",
     });
     store.createCredential({
       id: "cred-b",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("b"),
+      secretEncrypted: await testEncrypt("b"),
       status: "active",
     });
     store.createCredential({
       id: "cred-c",
       accountId: "openrouter-main",
-      secretEncrypted: encryptSecret("c"),
+      secretEncrypted: await testEncrypt("c"),
       status: "active",
     });
     // Disable the two default creds so only A/B/C compete.
@@ -69,7 +68,7 @@ describe("burn policy", () => {
 
     const sim = await app.inject({
       method: "POST",
-      url: "/api/routing/simulate",
+      url: "/api/admin/simulate",
       payload: {
         resource: "llm:model:nemotron-3-super-120b",
         capability: "llm.chat",
@@ -77,7 +76,7 @@ describe("burn policy", () => {
       },
     });
     expect(sim.statusCode).toBe(200);
-    const ranked = sim.json().data.eligible as Array<{
+    const ranked = sim.json().eligible as Array<{
       provider: string;
       reason: string;
       score: number;
@@ -117,14 +116,14 @@ describe("burn policy", () => {
     });
     const sim = await app.inject({
       method: "POST",
-      url: "/api/routing/simulate",
+      url: "/api/admin/simulate",
       payload: {
         resource: "llm:model:nemotron-3-super-120b",
         capability: "llm.chat",
         policy: "burn",
       },
     });
-    const filtered = sim.json().data.filtered as Array<{ reason: string }>;
+    const filtered = sim.json().filtered as Array<{ reason: string }>;
     expect(filtered.some((f) => f.reason.includes("exhausted"))).toBe(true);
   });
 

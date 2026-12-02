@@ -45,6 +45,11 @@ async function runSearch(call: ToolCall): Promise<NormalizedResponse> {
   };
   if (q.includeDomains?.length) upstream.includeDomains = q.includeDomains;
   if (q.excludeDomains?.length) upstream.excludeDomains = q.excludeDomains;
+  if (q.recencyDays != null) {
+    upstream.startPublishedDate = new Date(
+      Date.now() - q.recencyDays * 86_400_000,
+    ).toISOString();
+  }
   const { json } = await call.post<{ results?: ExaSearchHit[] }>(
     "/search",
     upstream,

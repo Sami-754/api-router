@@ -1,32 +1,29 @@
 # API Reference
 
-Two runtimes expose the same OpenAI-compatible and web-tool API:
+Cloudflare Worker base URL: `https://api-router.adnanahmedsami7.workers.dev` (local dev via `pnpm dev` at `http://127.0.0.1:8787`).
 
-| Runtime | Default Base URL | Auth |
-|---|---|---|
-| **Local Node server** | `http://127.0.0.1:4500` | None (loopback-only local-first service) |
-| **Cloudflare Worker** | `https://api-router.adnanahmedsami7.workers.dev` | `Authorization: Bearer <ROUTER_API_KEY>` or `x-api-key: <ROUTER_API_KEY>` on all `/v1/*` and `/api/*` routes (`/healthz` is public) |
+- **Auth:** `Authorization: Bearer <ROUTER_API_KEY>` (case-insensitive scheme) or `x-api-key: <ROUTER_API_KEY>` on all `/v1/*`, OpenAI aliases, and `/api/*` routes. `/healthz` is public.
+- **Path normalization:** Duplicate/trailing slashes are collapsed and `/models`, `/models/:id`, `/chat/completions`, `/responses`, and `/messages` also work without the `/v1` prefix.
+- **CORS:** Exposes `X-Router-Via`, `X-Router-Policy`, `X-Router-Attempts`, and `X-Router-Request-ID`.
 
 ---
 
 ## Health
 
-- `GET /healthz` → `{"ok": true, "db": "connected"}` (Worker) or `{"ok": true}` (local)
+- `GET /healthz` → `{"ok": true, "db": "connected"}` (`503` if D1 unreachable)
 
 ---
 
 ## OpenAI-Compatible & Protocol Endpoints
 
-On the Cloudflare Worker, duplicate/trailing slashes are normalized and `/models`, `/models/:id`, `/chat/completions`, `/responses`, and `/messages` also work without the `/v1` prefix.
-
 ### `GET /v1/models` & `GET /v1/models/:id`
 
-- `GET /v1/models` — Returns OpenAI list `{ object: "list", data: [{ id, object: "model", created, owned_by, capabilities }] }`.
-- `GET /v1/models/:id` (Worker) — Returns a single OpenAI `Model` object for canonical IDs or `provider::model` pins (`404` `model_not_found` if unknown).
+- `GET /v1/models` — Lists routable LLM models (models with at least one enabled route on an enabled provider/account with an active credential): `{ object: "list", data: [{ id, object: "model", created, owned_by, capabilities }] }`.
+- `GET /v1/models/:id` — Resolves canonical IDs, upstream model aliases, or `provider::model` pins (`404` `model_not_found` if unmapped on the requested provider).
 
 ### `POST /v1/chat/completions`
 
-Standard OpenAI Chat Completions payload (supports `stream: true`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `frequency_penalty`, `presence_penalty`, `seed`, `reasoning_effort`, nullable optional fields, `role: "developer"`, and text-part content arrays) plus optional `routing`:
+Standard OpenAI Chat Completions payload (supports `stream: true`, `stream_options.include_usage`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `frequency_penalty`, `presence_penalty`, `seed`, `reasoning_effort`, `reasoning_content` pass-through, nullable optional fields, `role: "developer"`, and text-part content arrays) plus optional `routing`:
 
 ```json
 {
@@ -45,7 +42,7 @@ Standard OpenAI Chat Completions payload (supports `stream: true`, `stream_optio
 
 Model string forms:
 - `"openai/gpt-oss-20b"` — auto-route canonical model across eligible providers/keys.
-- `"groq::openai/gpt-oss-20b"` — pin to provider `groq` (`::` separator preserves `/` in model IDs).
+- `"groq::openai/gpt-oss-20b"` — pin to provider `groq` (`::` preserves `/` in model IDs).
 - `"auto:free"` — virtual alias fanning out across enabled free-tier mappings.
 
 Routing headers (body `routing` takes precedence): `X-Router-Provider`, `X-Router-Account`, `X-Router-Credential`, `X-Router-Policy`.
@@ -54,11 +51,11 @@ Response headers: `X-Router-Via`, `X-Router-Policy`, `X-Router-Attempts`, `X-Rou
 
 ### `POST /v1/responses`
 
-OpenAI Responses API shim (supports `instructions`, string or item-array `input` including `message`/`developer`/`function_call`/`function_call_output`, flat `tools`, `tool_choice`, `text.format`, `reasoning.effort`, `max_output_tokens`, `stream: true` with `event: response.*` SSE events). Compatible with n8n's OpenAI Chat Model default `Use Responses API: true`.
+OpenAI Responses API shim (n8n v2 default compatible): supports `instructions`, string or item-array `input` (`message`, `developer`, `function_call`, `function_call_output`), flat `tools`, `tool_choice`, `text.format`, `reasoning.effort`, `max_output_tokens`, and `stream: true` emitting full `event: response.*` SSE lifecycles including streamed `function_call` tool calls.
 
 ### `POST /v1/messages`
 
-Anthropic Messages API shim (`{ model, messages, system?, max_tokens, temperature?, stream? }`, Anthropic error envelope).
+Anthropic Messages API shim: supports `system`, `messages` (text, `tool_use`, `tool_result` blocks), `tools`, `tool_choice`, `max_tokens`, `temperature`, `top_p`, `stop_sequences`, `stream: true`, accurate `stop_reason` (`end_turn`, `max_tokens`, `tool_use`), and Anthropic error envelopes.
 
 ---
 
@@ -84,45 +81,27 @@ Usage metrics recorded per capability: `searches`, `pages`, `crawl_units`.
 
 ---
 
-## Cloudflare Worker Admin API (`/api/admin/*`)
+## Admin API (`/api/admin/*`)
 
 All admin routes require `ROUTER_API_KEY` and never return plaintext secrets.
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/api/admin/import-json` | Validate `{ keys: [{ platform, key, label?, baseUrl?, models?, priority? }], discover? }`, encrypt with `MASTER_KEY`, upsert providers/accounts/keys/routes, refresh `auto:free`; returns redacted summary (`••••abcd`). |
-| `POST` | `/api/admin/sync-models` | Re-pull live `/models` across enabled providers and rebuild `auto:free`. |
 | `GET` | `/api/admin/status` | Providers, counts, credentials with redacted `hint` (`••••abcd`), active cooldowns, quotas, and last 25 request logs. |
+| `GET` | `/api/admin/requests` | Query request history (`?limit=1..200&status=success|error&provider=<id>`). |
+| `POST` | `/api/admin/simulate` | Dry-run candidate scoring & eligibility filter breakdown for `{ model?, resource?, capability?, policy?, provider?, account?, credential?, allowCrossProviderFallback?, requestedTokens?, estimatedCost? }`. |
+| `POST` | `/api/admin/import-json` | Validate `{ keys: [{ platform, key, label?, baseUrl?, models?, priority? }], discover? }`, encrypt with `MASTER_KEY`, upsert providers/accounts/keys/routes, refresh `auto:free`; returns redacted summary. |
+| `POST` | `/api/admin/sync-models` | Re-pull live `/models` across enabled providers and rebuild `auto:free`. Optional body `{ providers?: string[], skipProprietary?: boolean, freeOnlyProviders?: string[] }` preserves curated catalogs. |
+| `PATCH` | `/api/admin/providers/:id` | Update `displayName`, `baseUrl` (SSRF-validated), `enabled`, or `priority`. |
 | `PATCH` | `/api/admin/keys/:id` | Update credential `status` (`active`/`disabled`/`invalid`) or `label`. |
 | `DELETE` | `/api/admin/keys/:id` | Delete a credential (cascades quotas/health). |
+| `POST` | `/api/admin/keys/:id/clear-cooldown` | Clear cooldowns for a key; pass `{ "reactivate": true }` to also restore an `invalid` key to `active`. |
+| `POST` | `/api/admin/cooldowns/clear` | Clear all active cooldowns across all credentials/models. |
 | `PUT` | `/api/admin/quotas` | Upsert a quota window on a credential (`burn` / rate-limit routing). |
 | `DELETE` | `/api/admin/quotas/:id` | Delete a quota window. |
 
 ---
 
-## Local Server Management API (`/api/*`) & Dashboard
-
-Served by the Node server (`src/server/app.ts`) alongside the React/Vite dashboard at `GET /dashboard`:
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/adapters` | Runtime + installable tool adapters |
-| `GET/POST/PATCH/DELETE` | `/api/providers`, `/api/providers/:id` | Manage providers |
-| `GET/POST/DELETE` | `/api/accounts`, `/api/accounts/:id` | Manage accounts (`409` on cross-provider move) |
-| `POST` | `/api/keys` | Key-first provisioning (`{ providerId, secret, label?, accountId? }`); auto-registers Exa/Tavily/Firecrawl/ZenRows routes |
-| `GET/POST/PATCH/DELETE` | `/api/credentials`, `/api/credentials/:id` | Manage encrypted credentials (redacted) |
-| `POST` | `/api/credentials/:id/validate` | Live credential probe (`definitive: false` when inconclusive) |
-| `GET/POST/DELETE` | `/api/resources`, `/api/resources/:id` | Manage canonical resources |
-| `GET/POST/PATCH/DELETE` | `/api/provider-resources`, `/api/provider-resources/:id` | Manage canonical ↔ upstream mappings |
-| `GET` | `/api/routes`, `/api/routes/counts` | Expanded routes with quotas/health; batched counts for list views |
-| `POST` | `/api/routing/simulate` | Dry-run candidate ranking and eligibility filter reasons |
-| `GET/POST/DELETE` | `/api/quotas`, `/api/quotas/:id` | Configure quota windows |
-| `GET` | `/api/usage`, `/api/requests`, `/api/requests/:id`, `/api/overview` | Usage sums, per-attempt history, dashboard summary |
-| `GET/PATCH` | `/api/settings` | Runtime default policy |
-| `POST` | `/api/maintenance/validate`, `/api/maintenance/sync` | Batch credential validation / live catalog sync |
-
----
-
 ## Stdio MCP Server
 
-`pnpm mcp` (`src/server/mcp.ts`) exposes `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`, and `chat` over stdio, forwarding every call to `ROUTER_URL` (default `http://127.0.0.1:4500`, `ROUTER_TIMEOUT_MS` default `90000`). When targeting the Cloudflare Worker, pass `ROUTER_API_KEY` (or keep it in gitignored `worker/.dev.vars`, which `pnpm mcp` reads automatically).
+`pnpm mcp` ([src/mcp.ts](../src/mcp.ts)) exposes `web_search`, `web_scrape`, `web_extract`, `web_crawl`, `web_map`, and `chat` over stdio, forwarding every call to `ROUTER_URL` (falls back to `ROUTER_WORKER_URL`, `worker/.dev.vars`, or `http://127.0.0.1:8787`, with `ROUTER_TIMEOUT_MS` default `90000`). Automatically attaches `Authorization: Bearer <ROUTER_API_KEY>` from env or gitignored `worker/.dev.vars`.

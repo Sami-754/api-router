@@ -28,6 +28,20 @@ export function msUntilReset(
   return Math.max(0, t - nowMs);
 }
 
+/**
+ * True when a transient provider response-header window has passed its reset
+ * timestamp. Those headers report short-lived RPM/TPM/RPD windows and must not
+ * keep a credential blocked after the advertised reset passes.
+ */
+export function isExpiredResponseHeaderWindow(
+  w: Pick<QuotaWindow, "source" | "resetAt">,
+  nowMs = Date.now(),
+): boolean {
+  if (w.source !== "response_headers" || !w.resetAt) return false;
+  const resetMs = Date.parse(w.resetAt);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
+}
+
 /** Renew only explicitly configured recurring windows. Provider credits and
  * fixed expiry records need a fresh observation, not an assumed refill. */
 function renewConfiguredWindow(
@@ -114,6 +128,7 @@ export function quotaViewForRoute(
   const windows: QuotaWindow[] = [];
 
   for (const stale of applicable) {
+    if (isExpiredResponseHeaderWindow(stale, nowMs)) continue;
     const original = renewConfiguredWindow(store, stale, nowMs);
     // Rate windows are evaluated live from usage_events in candidates() —
     // static counters never reset, so they must not hard-block here.
@@ -168,7 +183,7 @@ export function quotaViewForRoute(
 // ---------------------------------------------------------------------------
 
 /** True when a window is enforced live from usage_events. */
-function isRateWindow(
+export function isRateWindow(
   w: Pick<
     QuotaWindow,
     "windowKind" | "windowSeconds" | "remainingValue" | "source"
@@ -190,7 +205,7 @@ function isRateWindow(
 }
 
 /** Start of the current window in ms epoch, or null when the window is static. */
-function rateWindowStartMs(
+export function rateWindowStartMs(
   w: Pick<QuotaWindow, "windowKind" | "windowSeconds">,
   nowMs: number,
 ): number | null {
@@ -230,6 +245,7 @@ export function rateChecksFor(
   const out: RateCheck[] = [];
   for (const w of store.listQuotaWindows(credentialId)) {
     if (!w.hard) continue;
+    if (isExpiredResponseHeaderWindow(w, nowMs)) continue;
     if (w.providerResourceId && w.providerResourceId !== providerResourceId)
       continue;
     if (!isRateWindow(w)) continue;

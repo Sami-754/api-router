@@ -91,6 +91,10 @@ export interface Route {
   credentialStatus: Credential["status"];
   providerResourceEnabled: boolean;
   providerPriority: number;
+  /** True when the mapped model/route is known free-tier. */
+  isFree?: boolean;
+  /** Optional relative cost per 1M tokens (USD) from provider_resource metadata. */
+  costPer1M?: number | null;
 }
 
 export type QuotaMetric =

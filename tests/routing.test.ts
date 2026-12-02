@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL, createTestSetup } from "./helpers.js";
+import {
+  CANONICAL,
+  chatJson,
+  createTestSetup,
+  testEncrypt,
+} from "./helpers.js";
 
 function chatBody(model: string) {
   return { model, messages: [{ role: "user", content: "hello" }] };
@@ -34,7 +39,6 @@ describe("routing semantics (P0)", () => {
 
   it("returns 404 for unknown provider pin", async () => {
     const { app, store } = await createTestSetup();
-    // Unknown provider: no adapter and no routes → no eligible routes.
     const res = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
@@ -82,11 +86,10 @@ describe("routing semantics (P0)", () => {
 
   it("supports multiple credentials under one provider", async () => {
     const { app, store } = await createTestSetup();
-    const { encryptSecret } = await import("../src/shared/crypto.js");
     store.createCredential({
       id: "cred-groq-2",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("groq-secret-2"),
+      secretEncrypted: await testEncrypt("groq-secret-2"),
       status: "active",
     });
     const routes = store.expandRoutes(CANONICAL, "llm.chat");
@@ -104,15 +107,12 @@ describe("routing semantics (P0)", () => {
     const groqFail: typeof fetch = async () =>
       new Response("overloaded", { status: 500 });
     const { app } = await createTestSetup({ fetchImpl: groqFail });
-    // Groq pinned + groq always 500 → must fail, never silently use openrouter.
     const res = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
       payload: chatBody("groq::nemotron-3-super-120b"),
     });
     expect(res.statusCode).toBe(502);
-    const logs = app; // request log records failure with attempts>=1
-    expect(logs).toBeDefined();
   });
 
   it("retryable failure falls back to another eligible route", async () => {
@@ -127,13 +127,11 @@ describe("routing semantics (P0)", () => {
           { status: 429 },
         );
       }
-      const { chatJson } = await import("./helpers.js");
       return new Response(JSON.stringify(chatJson("via-openrouter")), {
         status: 200,
       });
     };
     const { app } = await createTestSetup({ fetchImpl: flaky });
-    // Force groq first via priority policy (groq priority 10 < openrouter 20).
     const res = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
@@ -177,25 +175,25 @@ function bearer(init?: RequestInit): string {
 }
 
 describe("per-provider key rotation", () => {
-  it("starts each request on the next key of that provider", async () => {
+  it("rotates across all keys via persisted LRU even across stateless Worker requests", async () => {
     const seen: string[] = [];
     const mock: typeof fetch = async (_url, init) => {
       seen.push(bearer(init));
-      const { chatJson } = await import("./helpers.js");
+      // Small delay so persisted ISO timestamps strictly separate in SQLite.
+      await new Promise((r) => setTimeout(r, 2));
       return new Response(JSON.stringify(chatJson("ok")), { status: 200 });
     };
     const { app, store } = await createTestSetup({ fetchImpl: mock });
-    const { encryptSecret } = await import("../src/shared/crypto.js");
     store.createCredential({
       id: "cred-groq-2",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("groq-secret-2"),
+      secretEncrypted: await testEncrypt("groq-secret-2"),
       status: "active",
     });
     store.createCredential({
       id: "cred-groq-3",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("groq-secret-3"),
+      secretEncrypted: await testEncrypt("groq-secret-3"),
       status: "active",
     });
     store.updateCredentialStatus("cred-or-1", "disabled");
@@ -232,17 +230,15 @@ describe("per-provider key rotation", () => {
           { status: 429 },
         );
       }
-      const { chatJson } = await import("./helpers.js");
       return new Response(JSON.stringify(chatJson("second-key")), {
         status: 200,
       });
     };
     const { app, store } = await createTestSetup({ fetchImpl: mock });
-    const { encryptSecret } = await import("../src/shared/crypto.js");
     store.createCredential({
       id: "cred-groq-2",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("groq-secret-2"),
+      secretEncrypted: await testEncrypt("groq-secret-2"),
       status: "active",
     });
     store.updateCredentialStatus("cred-or-1", "disabled");
@@ -265,17 +261,15 @@ describe("per-provider key rotation", () => {
           status: 401,
         });
       }
-      const { chatJson } = await import("./helpers.js");
       return new Response(JSON.stringify(chatJson("live-key")), {
         status: 200,
       });
     };
     const { app, store } = await createTestSetup({ fetchImpl: mock });
-    const { encryptSecret } = await import("../src/shared/crypto.js");
     store.createCredential({
       id: "cred-groq-2",
       accountId: "groq-main",
-      secretEncrypted: encryptSecret("groq-secret-2"),
+      secretEncrypted: await testEncrypt("groq-secret-2"),
       status: "active",
     });
     store.updateCredentialStatus("cred-or-1", "disabled");
@@ -301,7 +295,6 @@ describe("per-provider key rotation", () => {
       );
     };
     const { app, store } = await createTestSetup({ fetchImpl: mock });
-    const { encryptSecret } = await import("../src/shared/crypto.js");
     for (const id of [
       "cred-groq-2",
       "cred-groq-3",
@@ -311,7 +304,7 @@ describe("per-provider key rotation", () => {
       store.createCredential({
         id,
         accountId: "groq-main",
-        secretEncrypted: encryptSecret(id),
+        secretEncrypted: await testEncrypt(id),
         status: "active",
       });
     }
@@ -328,7 +321,6 @@ describe("per-provider key rotation", () => {
 
   it("resolves provider upstream model ID to canonical resource", async () => {
     const { app } = await createTestSetup();
-    // Upstream ID is "nvidia/nemotron-3-super-120b", mapped to canonical "nemotron-3-super-120b".
     const res = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
@@ -415,10 +407,8 @@ describe("per-provider key rotation", () => {
     const mockPaymentRequired: typeof fetch = async (url) => {
       attempts++;
       if (String(url).includes("groq")) {
-        // Bare 402 with no body keywords
         return new Response("Payment Required", { status: 402 });
       }
-      const { chatJson } = await import("./helpers.js");
       return new Response(
         JSON.stringify(chatJson("via-openrouter-after-402")),
         {

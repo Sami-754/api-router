@@ -3,6 +3,7 @@ import {
   networkError,
   timeoutError,
 } from "../provider-sdk/error-classify.js";
+import { parseRateLimitHeaders } from "../provider-sdk/rate-headers.js";
 import type {
   AdapterContext,
   CapabilityDescriptor,
@@ -317,6 +318,10 @@ export class ZenRowsAdapter implements ProviderAdapter {
 
     if (!res.ok) {
       const classified = classifyZenRowsHttp(res.status, text, secret);
+      const rate = parseRateLimitHeaders(res.headers);
+      if (rate.retryAfterMs !== undefined) {
+        classified.retryAfterMs = rate.retryAfterMs;
+      }
       throw withProviderError(classified.message, classified);
     }
     return { status: res.status, text };

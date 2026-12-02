@@ -9,12 +9,13 @@ import {
   SKIP_MODEL_RE,
   isFreeModel,
   refreshAutoFreeAlias,
-} from "../../src/server/free-models.js";
+} from "../../src/catalog/models.js";
+import { TOOL_PROVIDERS, ensureToolMappings } from "../../src/catalog/tools.js";
 import {
-  TOOL_PROVIDERS,
-  ensureToolMappings,
-} from "../../src/server/tool-catalog.js";
-import { encryptSecretAsync, maskSecretHint } from "./crypto.js";
+  createSecretVault,
+  maskSecretHint,
+  type SecretVault,
+} from "./crypto.js";
 import type { D1SnapshotStore } from "./d1-store.js";
 import {
   LLM_PROVIDERS,
@@ -161,6 +162,7 @@ export async function importKeysIntoStore(opts: {
   const { store, masterKey, input } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const shouldDiscover = input.discover ?? true;
+  const vault = createSecretVault(masterKey);
 
   type Entry = {
     platform: string;
@@ -214,7 +216,7 @@ export async function importKeysIntoStore(opts: {
 
       const { added, skipped, hints } = await upsertPlatformCredentials(
         store,
-        masterKey,
+        vault,
         toolSpec.id,
         entries.map((e) => ({ label: e.label, secret: e.key })),
       );
@@ -289,7 +291,7 @@ export async function importKeysIntoStore(opts: {
 
     const { added, skipped, hints } = await upsertPlatformCredentials(
       store,
-      masterKey,
+      vault,
       providerId,
       secretEntries,
     );
@@ -371,7 +373,7 @@ export async function importKeysIntoStore(opts: {
 
 async function upsertPlatformCredentials(
   store: D1SnapshotStore,
-  masterKey: string,
+  vault: SecretVault,
   providerId: string,
   secrets: Array<{ label: string; secret: string }>,
 ): Promise<{ added: number; skipped: number; hints: string[] }> {
@@ -413,7 +415,7 @@ async function upsertPlatformCredentials(
     let credId = credBase;
     let m = 2;
     while (store.getCredential(credId)) credId = `${credBase}-${m++}`;
-    const secretEncrypted = await encryptSecretAsync(s.secret, masterKey);
+    const secretEncrypted = await vault.encrypt(s.secret);
     store.cacheDecryptedSecret(secretEncrypted, s.secret);
     store.createCredential({
       id: credId,

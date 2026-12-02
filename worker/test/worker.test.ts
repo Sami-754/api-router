@@ -1,11 +1,21 @@
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { encryptSecret } from "../../src/shared/crypto.js";
 import { decryptSecretAsync, encryptSecretAsync } from "../src/crypto.js";
 import type { WorkerEnv } from "../src/env.js";
 import { createWorkerHandler } from "../src/handlers.js";
+
+/** Helper to produce a legacy `gcm1.` ciphertext for backward-compat decrypt testing. */
+function legacyGcm1Encrypt(plaintext: string, masterKey: string): string {
+  const key = createHash("sha256").update(masterKey, "utf8").digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `gcm1.${iv.toString("base64")}.${tag.toString("base64")}.${ct.toString("base64")}`;
+}
 
 const MIGRATION_SQL = readFileSync(
   resolve(process.cwd(), "worker/migrations/0001_init.sql"),
@@ -31,8 +41,7 @@ function createMockD1() {
     }
     async first<T = Record<string, unknown>>(col?: string): Promise<T | null> {
       const row = sqlite.prepare(this.sql).get(...this.params) as
-        | Record<string, unknown>
-        | undefined;
+        Record<string, unknown> | undefined;
       if (!row) return null;
       if (col) return (row[col] as T) ?? null;
       return row as T;
@@ -70,7 +79,10 @@ function createMockD1() {
       };
     }
     async raw() {
-      return sqlite.prepare(this.sql).raw(true).all(...this.params);
+      return sqlite
+        .prepare(this.sql)
+        .raw(true)
+        .all(...this.params);
     }
   }
 
@@ -141,7 +153,15 @@ function createHarness(fetchImpl?: typeof fetch) {
     return res;
   }
 
-  return { db, sqlite, env, ctx, handler, call, flush: () => Promise.all(pending.splice(0)) };
+  return {
+    db,
+    sqlite,
+    env,
+    ctx,
+    handler,
+    call,
+    flush: () => Promise.all(pending.splice(0)),
+  };
 }
 
 describe("Cloudflare Worker vault & auth", () => {
@@ -150,7 +170,7 @@ describe("Cloudflare Worker vault & auth", () => {
     expect(enc.startsWith("wc1.")).toBe(true);
     expect(await decryptSecretAsync(enc, MASTER_KEY)).toBe("sk-secret-1234");
 
-    const legacy = encryptSecret("sk-legacy-5678", MASTER_KEY);
+    const legacy = legacyGcm1Encrypt("sk-legacy-5678", MASTER_KEY);
     expect(legacy.startsWith("gcm1.")).toBe(true);
     expect(await decryptSecretAsync(legacy, MASTER_KEY)).toBe("sk-legacy-5678");
   });
@@ -386,9 +406,7 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
     const statusJson = (await (await h.call("/api/admin/status")).json()) as {
       credentials: Array<{ id: string; providerId: string; hint: string }>;
     };
-    const credSoon = statusJson.credentials.find(
-      (c) => c.hint === "••••2222",
-    )!;
+    const credSoon = statusJson.credentials.find((c) => c.hint === "••••2222")!;
     const credLater = statusJson.credentials.find(
       (c) => c.hint === "••••3333",
     )!;
@@ -440,7 +458,11 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
         return new Response(
           JSON.stringify({
             results: [
-              { title: "CF Docs", url: "https://developers.cloudflare.com", content: "Workers" },
+              {
+                title: "CF Docs",
+                url: "https://developers.cloudflare.com",
+                content: "Workers",
+              },
             ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -491,7 +513,9 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
       }),
     });
     expect(streamRes.status).toBe(200);
-    expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(streamRes.headers.get("content-type")).toContain(
+      "text/event-stream",
+    );
     const sseText = await streamRes.text();
     await h.flush();
     expect(sseText).toContain('"content":"hel"');
@@ -538,11 +562,7 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
         10,
         "2020-01-01T00:00:00.000Z",
       );
-    await h.handler.scheduled(
-      {} as ScheduledController,
-      h.env,
-      h.ctx,
-    );
+    await h.handler.scheduled({} as ScheduledController, h.env, h.ctx);
     await h.flush();
     const remainingOld = h.sqlite
       .prepare("SELECT id FROM request_logs WHERE id = 'old_log'")
@@ -607,7 +627,12 @@ describe("Cloudflare Worker key import, routing, failover & streaming", () => {
     const listRes = await h.call("/v1/models");
     const listJson = (await listRes.json()) as {
       object: string;
-      data: Array<{ id: string; object: string; created: number; owned_by: string }>;
+      data: Array<{
+        id: string;
+        object: string;
+        created: number;
+        owned_by: string;
+      }>;
     };
     expect(listJson.object).toBe("list");
     expect(typeof listJson.data[0]?.created).toBe("number");

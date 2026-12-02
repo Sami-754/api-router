@@ -40,6 +40,7 @@ export interface NormalizedChatResponse {
     message: {
       role: string;
       content: string | null;
+      reasoning_content?: string | null;
       tool_calls?: unknown[];
     };
     finishReason: string | null;
@@ -49,6 +50,8 @@ export interface NormalizedChatResponse {
     completionTokens: number;
     totalTokens: number;
   };
+  /** Live rate-limit windows observed from upstream response headers. */
+  quotaSnapshots?: QuotaSnapshot[];
   raw?: unknown;
 }
 
@@ -193,6 +196,10 @@ export interface ProviderError {
   retryable: boolean;
   statusCode?: number;
   providerCode?: string;
+  /** Suggested cooldown duration parsed from Retry-After / x-ratelimit-reset headers. */
+  retryAfterMs?: number;
+  /** Live rate-limit windows observed on an error response (e.g. HTTP 429). */
+  quotaSnapshots?: QuotaSnapshot[];
 }
 
 export interface CapabilityDescriptor {
@@ -240,6 +247,8 @@ export interface ProviderAdapter {
 /** One streamed delta. Adapters yield content; the server frames SSE. */
 export interface StreamChunk {
   delta: string;
+  /** Reasoning/chain-of-thought delta (e.g. DeepSeek-R1, QwQ, GPT-OSS). */
+  reasoningDelta?: string;
   /** OpenAI-style tool-call deltas, forwarded verbatim for agent clients. */
   toolCalls?: unknown[];
   finishReason?: string | null;
@@ -248,6 +257,8 @@ export interface StreamChunk {
     completionTokens: number;
     totalTokens: number;
   };
+  /** Optional rate-limit snapshots captured from the initial SSE response headers. */
+  quotaSnapshots?: QuotaSnapshot[];
 }
 
 /** Route enriched with decrypted credential for execution. Secret stays in memory only. */

@@ -1,14 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { openTestDb } from "./helpers.js";
-import { SqliteStore } from "../src/db/sqlite-store.js";
-import { ProviderRegistry } from "../src/provider-sdk/registry.js";
-import { ExaAdapter } from "../src/adapters/exa.js";
-import { TavilyAdapter } from "../src/adapters/tavily.js";
-import { Router } from "../src/core/router.js";
-import { buildApp } from "../src/server/app.js";
-import { encryptSecret } from "../src/shared/crypto.js";
-
-process.env.MASTER_KEY ??= "test-master-key-0123456789abcdef0123456789";
+import { D1SnapshotStore } from "../worker/src/d1-store.js";
+import {
+  TEST_MASTER_KEY,
+  createMockD1,
+  createWorkerApp,
+  testEncrypt,
+} from "./helpers.js";
 
 function exaJson() {
   return {
@@ -36,29 +33,8 @@ function tavilyJson() {
 }
 
 async function setupSearch(fetchImpl?: typeof fetch) {
-  const db = openTestDb();
-  const store = new SqliteStore(db);
-  const registry = new ProviderRegistry();
-  registry.register(new ExaAdapter());
-  registry.register(new TavilyAdapter());
-  const router = new Router({
-    store,
-    registry,
-    defaultPolicy: "auto",
-    maxAttempts: 4,
-    timeoutMs: 5000,
-    fetchImpl:
-      fetchImpl ??
-      (async (url) => {
-        const u = String(url);
-        const body = u.includes("exa") ? exaJson() : tavilyJson();
-        return new Response(JSON.stringify(body), { status: 200 });
-      }),
-    defaultBaseUrls: {
-      exa: "https://api.exa.ai",
-      tavily: "https://api.tavily.com",
-    },
-  });
+  const { db, sqlite } = createMockD1();
+  const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
   store.upsertProvider({
     id: "exa",
     displayName: "Exa",
@@ -102,21 +78,28 @@ async function setupSearch(fetchImpl?: typeof fetch) {
   store.createCredential({
     id: "cred-exa-1",
     accountId: "exa-main",
-    secretEncrypted: encryptSecret("exa-k"),
+    secretEncrypted: await testEncrypt("exa-k"),
     status: "active",
   });
   store.createCredential({
     id: "cred-tavily-1",
     accountId: "tavily-main",
-    secretEncrypted: encryptSecret("tavily-k"),
+    secretEncrypted: await testEncrypt("tavily-k"),
     status: "active",
   });
-  const app = await buildApp({
+  await store.flush(db);
+
+  const { app } = createWorkerApp({
+    db,
+    sqlite,
     store,
-    registry,
-    router,
-    settings: { defaultPolicy: "auto" },
-    fetchImpl: undefined,
+    fetchImpl:
+      fetchImpl ??
+      (async (url) => {
+        const u = String(url);
+        const body = u.includes("exa") ? exaJson() : tavilyJson();
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
   });
   return { app, store };
 }
@@ -142,7 +125,7 @@ describe("web.search slice (P2)", () => {
       payload: { query: "x", routing: { provider: "tavily" } },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.headers["x-router-via"]).toBe("tavily/web.search");
+    expect(res.headers["x-router-via"]).toBe("tavily/search");
     expect(res.json().results[0].title).toBe("Tavily hit");
   });
 
@@ -176,14 +159,13 @@ describe("web.search slice (P2)", () => {
     expect(res.statusCode).toBe(502);
   });
 
-  it("adding a search provider needs no core changes (registry only)", async () => {
+  it("adding a search provider credential needs no core changes", async () => {
     const { store } = await setupSearch();
-    // Same canonical capability, second exa account/cred → new executable route.
     store.upsertAccount({ id: "exa-second", providerId: "exa", enabled: true });
     store.createCredential({
       id: "cred-exa-2",
       accountId: "exa-second",
-      secretEncrypted: encryptSecret("k2"),
+      secretEncrypted: await testEncrypt("k2"),
       status: "active",
     });
     expect(store.expandRoutes("web.search", "web.search").length).toBe(3);

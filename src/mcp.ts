@@ -5,12 +5,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-// MCP wrapper around the running router (local server or Cloudflare Worker).
+// MCP wrapper around the Cloudflare Worker router.
 // Thin forwarder only — ALL routing (eligibility, policy scoring, per-key
-// rotation, fallback, accounting) runs in the router core, so every MCP tool
+// rotation, fallback, accounting) runs in the Worker core, so every MCP tool
 // call inherits it with zero extra logic here.
 //
-// Run: `pnpm mcp` (env ROUTER_URL, optional ROUTER_API_KEY).
+// Run: `pnpm mcp` (env ROUTER_URL / ROUTER_WORKER_URL, ROUTER_API_KEY, or worker/.dev.vars).
 // Client config: { "command": "pnpm", "args": ["mcp"], "cwd": "<repo>" }.
 
 export interface McpOptions {
@@ -236,24 +236,27 @@ export function createMcpServer(opts: McpOptions): McpServer {
   return server;
 }
 
-function loadWorkerDevApiKey(): string | undefined {
+function loadWorkerDevVars(): Record<string, string> {
   const p = resolve(process.cwd(), "worker/.dev.vars");
-  if (!existsSync(p)) return undefined;
+  if (!existsSync(p)) return {};
   try {
-    return parseDotenv(readFileSync(p, "utf8")).ROUTER_API_KEY || undefined;
+    return parseDotenv(readFileSync(p, "utf8"));
   } catch {
-    return undefined;
+    return {};
   }
 }
 
 // stdio entrypoint — only when executed directly (`pnpm mcp`), never on import.
 const invokedAs = process.argv[1] ?? "";
-if (
-  invokedAs.endsWith("src/server/mcp.ts") ||
-  invokedAs.endsWith("dist/server/mcp.js")
-) {
-  const routerUrl = process.env.ROUTER_URL ?? "http://127.0.0.1:4500";
-  const apiKey = process.env.ROUTER_API_KEY ?? loadWorkerDevApiKey();
+if (invokedAs.endsWith("src/mcp.ts")) {
+  const devVars = loadWorkerDevVars();
+  const routerUrl =
+    process.env.ROUTER_URL ??
+    process.env.ROUTER_WORKER_URL ??
+    devVars.ROUTER_WORKER_URL ??
+    "http://127.0.0.1:8787";
+  const apiKey =
+    process.env.ROUTER_API_KEY ?? devVars.ROUTER_API_KEY ?? undefined;
   const server = createMcpServer({
     routerUrl,
     apiKey,

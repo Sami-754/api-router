@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Router } from "../src/core/router.js";
 import { defineToolAdapter } from "../src/adapters/tool-base.js";
-import { CANONICAL, chatJson, createTestSetup } from "./helpers.js";
-import { encryptSecret } from "../src/shared/crypto.js";
-import { validateCredentialById } from "../src/server/validate.js";
 import {
-  refreshAutoFreeAlias,
   AUTO_FREE_RESOURCE_ID,
-} from "../src/server/free-models.js";
+  refreshAutoFreeAlias,
+} from "../src/catalog/models.js";
+import { Router } from "../src/core/router.js";
+import {
+  CANONICAL,
+  chatJson,
+  createTestSetup,
+  testEncrypt,
+} from "./helpers.js";
 
 const body = {
   model: "nemotron-3-super-120b",
@@ -83,7 +86,7 @@ describe("routing audit regressions", () => {
     s.store.createCredential({
       id: "budget-key",
       accountId: "budget-main",
-      secretEncrypted: encryptSecret("budget-secret"),
+      secretEncrypted: await testEncrypt("budget-secret"),
       status: "active",
     });
     s.store.upsertResource({
@@ -103,6 +106,7 @@ describe("routing audit regressions", () => {
       store: s.store,
       registry: s.registry,
       timeoutMs: 100,
+      decryptSecret: s.store.decryptSecret,
       fetchImpl: async () => {
         calls++;
         now += 150;
@@ -121,6 +125,7 @@ describe("routing audit regressions", () => {
     ).rejects.toMatchObject({ errorClass: "timeout" });
     expect(calls).toBe(1);
   });
+
   it.each([false, true])(
     "applies one total time budget across fallback attempts (stream=%s)",
     async (streaming) => {
@@ -132,6 +137,7 @@ describe("routing audit regressions", () => {
         store: s.store,
         registry: s.registry,
         timeoutMs: 100,
+        decryptSecret: s.store.decryptSecret,
         fetchImpl: async () => {
           calls++;
           now += 150;
@@ -145,21 +151,22 @@ describe("routing audit regressions", () => {
     },
   );
 
-  it("rejects an account move that would send existing credentials to a different provider", async () => {
+  it("rejects moving an existing account to a different provider", async () => {
     const s = await setup();
-    const res = await s.app.inject({
-      method: "POST",
-      url: "/api/accounts",
-      payload: { id: "groq-main", providerId: "openrouter" },
-    });
-    expect(res.statusCode).toBe(409);
+    expect(() =>
+      s.store.upsertAccount({
+        id: "groq-main",
+        providerId: "openrouter",
+        enabled: true,
+      }),
+    ).toThrow(/different provider/i);
     expect(s.store.getAccount("groq-main")?.providerId).toBe("groq");
   });
 
   it.each([
-    ["/api/providers/groq", { enabled: "false" }],
-    ["/api/credentials/cred-groq-1", { status: "made-up" }],
-  ])("validates management patches for %s", async (url, payload) => {
+    ["/api/admin/providers/groq", { enabled: "false" }],
+    ["/api/admin/keys/cred-groq-1", { status: "made-up" }],
+  ])("validates admin patches for %s", async (url, payload) => {
     const s = await setup();
     const res = await s.app.inject({
       method: "PATCH",
@@ -197,7 +204,7 @@ describe("routing audit regressions", () => {
       s.store.createCredential({
         id: "cred-groq-2",
         accountId: "groq-main",
-        secretEncrypted: encryptSecret("groq-secret-2"),
+        secretEncrypted: await testEncrypt("groq-secret-2"),
         status: "active",
       });
       for (const [id, used] of [
@@ -493,36 +500,6 @@ describe("routing audit regressions", () => {
   });
 });
 
-describe("credential validation audit regressions", () => {
-  it.each([429, 500, 404, 403])(
-    "does not retire a key after inconclusive HTTP %s",
-    async (status) => {
-      const s = await setup(
-        async () => new Response("temporarily unavailable", { status }),
-      );
-      await validateCredentialById(
-        s.store,
-        s.registry,
-        "cred-groq-1",
-        async () => new Response("temporarily unavailable", { status }),
-      );
-      expect(s.store.getCredential("cred-groq-1")?.status).toBe("active");
-      expect(s.store.getCredential("cred-groq-1")?.lastValidatedAt).toBeNull();
-    },
-  );
-  it("does not enable a disabled key just because a validation probe succeeded", async () => {
-    const s = await setup();
-    s.store.updateCredentialStatus("cred-groq-1", "disabled");
-    await validateCredentialById(
-      s.store,
-      s.registry,
-      "cred-groq-1",
-      async () => new Response("{}"),
-    );
-    expect(s.store.getCredential("cred-groq-1")?.status).toBe("disabled");
-  });
-});
-
 describe("stream adapter audit regressions", () => {
   it.each([false, true])(
     "keeps the timeout active while reading the response body (stream=%s)",
@@ -532,6 +509,7 @@ describe("stream adapter audit regressions", () => {
         store: s.store,
         registry: s.registry,
         timeoutMs: 30,
+        decryptSecret: s.store.decryptSecret,
         fetchImpl: async (_url, init) => {
           return new Response(
             new ReadableStream({

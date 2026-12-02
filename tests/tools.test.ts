@@ -1,17 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { openTestDb } from "./helpers.js";
-import { SqliteStore } from "../src/db/sqlite-store.js";
-import { ProviderRegistry } from "../src/provider-sdk/registry.js";
-import { ExaAdapter } from "../src/adapters/exa.js";
-import { TavilyAdapter } from "../src/adapters/tavily.js";
 import { FirecrawlAdapter } from "../src/adapters/firecrawl.js";
-import { ZenRowsAdapter } from "../src/adapters/zenrows.js";
 import { defineToolAdapter } from "../src/adapters/tool-base.js";
+import { ZenRowsAdapter } from "../src/adapters/zenrows.js";
 import { Router } from "../src/core/router.js";
-import { buildApp } from "../src/server/app.js";
-import { encryptSecret } from "../src/shared/crypto.js";
-
-process.env.MASTER_KEY ??= "test-master-key-0123456789abcdef0123456789";
+import { ProviderRegistry } from "../src/provider-sdk/registry.js";
+import { D1SnapshotStore } from "../worker/src/d1-store.js";
+import {
+  TEST_MASTER_KEY,
+  createMockD1,
+  createWorkerApp,
+  reloadTestStore,
+  testEncrypt,
+} from "./helpers.js";
 
 const CAPS = [
   "web.search",
@@ -28,7 +28,6 @@ function toolFetch(): typeof fetch {
     const hit = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), { status });
 
-    // ---- exa ----
     if (u.includes("exa")) {
       if (u.endsWith("/search")) {
         return hit({
@@ -54,7 +53,6 @@ function toolFetch(): typeof fetch {
         });
       }
     }
-    // ---- tavily ----
     if (u.includes("tavily")) {
       if (u.endsWith("/search")) {
         return hit({
@@ -95,7 +93,6 @@ function toolFetch(): typeof fetch {
         });
       }
     }
-    // ---- firecrawl ----
     if (u.includes("firecrawl")) {
       if (u.endsWith("/v2/search")) {
         return hit({
@@ -147,27 +144,9 @@ function toolFetch(): typeof fetch {
   }) as typeof fetch;
 }
 
-async function setupTools() {
-  const db = openTestDb();
-  const store = new SqliteStore(db);
-  const registry = new ProviderRegistry();
-  registry.register(new ExaAdapter());
-  registry.register(new TavilyAdapter());
-  registry.register(new FirecrawlAdapter());
-  const fetchImpl = toolFetch();
-  const router = new Router({
-    store,
-    registry,
-    defaultPolicy: "auto",
-    maxAttempts: 8,
-    timeoutMs: 5000,
-    fetchImpl,
-    defaultBaseUrls: {
-      exa: "https://api.exa.ai",
-      tavily: "https://api.tavily.com",
-      firecrawl: "https://api.firecrawl.dev",
-    },
-  });
+async function setupTools(customFetch?: typeof fetch) {
+  const { db, sqlite } = createMockD1();
+  const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
   for (const p of [
     { id: "exa", name: "Exa", base: "https://api.exa.ai" },
     { id: "tavily", name: "Tavily", base: "https://api.tavily.com" },
@@ -188,7 +167,7 @@ async function setupTools() {
     store.createCredential({
       id: `cred-${p.id}-1`,
       accountId: `${p.id}-main`,
-      secretEncrypted: encryptSecret(`${p.id}-k`),
+      secretEncrypted: await testEncrypt(`${p.id}-k`),
       status: "active",
     });
   }
@@ -200,7 +179,6 @@ async function setupTools() {
       capabilities: [cap],
     });
   }
-  // Overlapping but NOT identical capabilities — the point of the model.
   const mappings: Array<[string, string, string[]]> = [
     ["exa", "search", ["web.search"]],
     ["exa", "contents", ["web.scrape", "web.extract"]],
@@ -224,14 +202,15 @@ async function setupTools() {
       });
     }
   }
-  const app = await buildApp({
+  await store.flush(db);
+
+  const { app } = createWorkerApp({
+    db,
+    sqlite,
     store,
-    registry,
-    router,
-    settings: { defaultPolicy: "auto" },
-    fetchImpl: undefined,
+    fetchImpl: customFetch ?? toolFetch(),
   });
-  return { app, store };
+  return { app, db, store };
 }
 
 describe("generic tool capabilities", () => {
@@ -248,7 +227,7 @@ describe("generic tool capabilities", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().object).toBe("scrape.result");
     expect(res.json().markdown).toContain("fc markdown");
-    expect(res.headers["x-router-via"]).toBe("firecrawl/web.scrape");
+    expect(res.headers["x-router-via"]).toBe("firecrawl/scrape");
   });
 
   it("scrapes via exa contents endpoint", async () => {
@@ -331,7 +310,6 @@ describe("generic tool capabilities", () => {
 
   it("returns 404/503 when no provider supports the capability", async () => {
     const { app, store } = await setupTools();
-    // Remove every web.map mapping → no routes at all.
     for (const pr of store.listProviderResources("web.map"))
       store.deleteProviderResource(pr.id);
     const res = await app.inject({
@@ -342,8 +320,8 @@ describe("generic tool capabilities", () => {
     expect([404, 503]).toContain(res.statusCode);
   });
 
-  it("records pages/crawl_units usage per capability", async () => {
-    const { app, store } = await setupTools();
+  it("records pages/requests usage per capability", async () => {
+    const { app, db } = await setupTools();
     await app.inject({
       method: "POST",
       url: "/v1/tools/scrape",
@@ -352,18 +330,17 @@ describe("generic tool capabilities", () => {
         routing: { provider: "firecrawl" },
       },
     });
+    const fresh = await reloadTestStore(db);
     const since = new Date(Date.now() - 60_000).toISOString();
-    expect(store.sumUsage("cred-firecrawl-1", "pages", since)).toBe(1);
-    expect(store.sumUsage("cred-firecrawl-1", "requests", since)).toBe(1);
+    expect(fresh.sumUsage("cred-firecrawl-1", "pages", since)).toBe(1);
+    expect(fresh.sumUsage("cred-firecrawl-1", "requests", since)).toBe(1);
   });
 });
 
 describe("plug-and-play provider contract", () => {
   it("a new tool provider needs only defineToolAdapter + registration", async () => {
-    const db = openTestDb();
-    const store = new SqliteStore(db);
+    const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
     const registry = new ProviderRegistry();
-    // A brand-new provider in ~20 lines, no core/route/quota edits.
     registry.register(
       defineToolAdapter({
         providerId: "acme",
@@ -401,6 +378,7 @@ describe("plug-and-play provider contract", () => {
       store,
       registry,
       fetchImpl,
+      decryptSecret: store.decryptSecret,
       defaultBaseUrls: { acme: "https://api.acme.test" },
     });
     store.upsertProvider({
@@ -414,7 +392,7 @@ describe("plug-and-play provider contract", () => {
     store.createCredential({
       id: "cred-acme-1",
       accountId: "acme-main",
-      secretEncrypted: encryptSecret("k"),
+      secretEncrypted: await testEncrypt("k"),
       status: "active",
     });
     store.upsertResource({
@@ -430,27 +408,25 @@ describe("plug-and-play provider contract", () => {
       capabilities: ["web.search"],
       enabled: true,
     });
-    const app = await buildApp({
-      store,
-      registry,
-      router,
-      settings: { defaultPolicy: "auto" },
-      fetchImpl: undefined,
+    const out = await router.execute({
+      resourceId: "web.search",
+      capability: "web.search",
+      normalized: {
+        kind: "web.search",
+        body: { requestId: "r1", query: "hi", maxResults: 5 },
+      },
     });
-    const res = await app.inject({
-      method: "POST",
-      url: "/v1/tools/search",
-      payload: { query: "hi" },
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().results[0].title).toBe("acme");
+    expect(out.response.kind).toBe("web.search");
+    if (out.response.kind === "web.search") {
+      expect(out.response.body.results[0].title).toBe("acme");
+    }
   });
 });
 
 describe("zenrows adapter", () => {
-  function setupZenRows(fetchImpl: typeof fetch) {
-    const db = openTestDb();
-    const store = new SqliteStore(db);
+  async function setupZenRows(fetchImpl: typeof fetch) {
+    const { db, sqlite } = createMockD1();
+    const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
     const registry = new ProviderRegistry();
     const adapter = new ZenRowsAdapter({ pollMs: 5 });
     registry.register(adapter);
@@ -461,6 +437,7 @@ describe("zenrows adapter", () => {
       maxAttempts: 4,
       timeoutMs: 5000,
       fetchImpl,
+      decryptSecret: store.decryptSecret,
       defaultBaseUrls: { zenrows: "https://api.zenrows.com" },
     });
     store.upsertProvider({
@@ -478,7 +455,7 @@ describe("zenrows adapter", () => {
     store.createCredential({
       id: "cred-zenrows-1",
       accountId: "zenrows-main",
-      secretEncrypted: encryptSecret("zr-secret-token-xyz"),
+      secretEncrypted: await testEncrypt("zr-secret-token-xyz"),
       status: "active",
     });
     for (const cap of [
@@ -502,7 +479,9 @@ describe("zenrows adapter", () => {
         enabled: true,
       });
     }
-    return { db, store, registry, router, adapter };
+    await store.flush(db);
+    const { app } = createWorkerApp({ db, sqlite, store, fetchImpl });
+    return { db, sqlite, store, registry, router, adapter, app };
   }
 
   it("scrapes and extracts markdown via /v1/ with mode=auto and response_type=markdown", async () => {
@@ -539,13 +518,7 @@ describe("zenrows adapter", () => {
       );
     }) as typeof fetch;
 
-    const { store, registry, router } = setupZenRows(fetchImpl);
-    const app = await buildApp({
-      store,
-      registry,
-      router,
-      settings: { defaultPolicy: "auto" },
-    });
+    const { app } = await setupZenRows(fetchImpl);
 
     const scrape = await app.inject({
       method: "POST",
@@ -557,7 +530,7 @@ describe("zenrows adapter", () => {
       },
     });
     expect(scrape.statusCode).toBe(200);
-    expect(scrape.headers["x-router-via"]).toBe("zenrows/web.scrape");
+    expect(scrape.headers["x-router-via"]).toBe("zenrows/fetch");
     expect(scrape.json()).toMatchObject({
       object: "scrape.result",
       url: "https://example.com/article",
@@ -664,38 +637,42 @@ describe("zenrows adapter", () => {
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const { store, registry, router } = setupZenRows(fetchImpl);
-    const app = await buildApp({
-      store,
-      registry,
-      router,
-      settings: { defaultPolicy: "auto" },
-    });
+    const { router } = await setupZenRows(fetchImpl);
 
-    const mapped = await app.inject({
-      method: "POST",
-      url: "/v1/tools/map",
-      payload: { url: "https://site.test", limit: 10 },
-    });
-    expect(mapped.statusCode).toBe(200);
-    expect(mapped.json().links).toEqual([
-      { url: "https://site.test/a" },
-      { url: "https://site.test/b" },
-    ]);
-
-    const crawled = await app.inject({
-      method: "POST",
-      url: "/v1/tools/crawl",
-      payload: { url: "https://site.test", limit: 5 },
-    });
-    expect(crawled.statusCode).toBe(200);
-    expect(crawled.json().pages).toEqual([
-      {
-        url: "https://site.test/p1",
-        title: "Page One",
-        markdown: "# Heading\nHello world",
+    const mapped = await router.execute({
+      resourceId: "web.map",
+      capability: "web.map",
+      normalized: {
+        kind: "web.map",
+        body: { requestId: "m1", url: "https://site.test", limit: 10 },
       },
-    ]);
+    });
+    expect(mapped.response.kind).toBe("web.map");
+    if (mapped.response.kind === "web.map") {
+      expect(mapped.response.body.links).toEqual([
+        { url: "https://site.test/a" },
+        { url: "https://site.test/b" },
+      ]);
+    }
+
+    const crawled = await router.execute({
+      resourceId: "web.crawl",
+      capability: "web.crawl",
+      normalized: {
+        kind: "web.crawl",
+        body: { requestId: "c1", url: "https://site.test", limit: 5 },
+      },
+    });
+    expect(crawled.response.kind).toBe("web.crawl");
+    if (crawled.response.kind === "web.crawl") {
+      expect(crawled.response.body.pages).toEqual([
+        {
+          url: "https://site.test/p1",
+          title: "Page One",
+          markdown: "# Heading\nHello world",
+        },
+      ]);
+    }
   });
 
   it("validates keys and reads quota via /v1/subscriptions/self/details without leaking secrets", async () => {
@@ -733,7 +710,6 @@ describe("zenrows adapter", () => {
           { status: 200 },
         );
       }
-      // Simulate upstream echoing secret in a 402 error on /v1/
       return new Response(
         JSON.stringify({
           code: "AUTH004",
@@ -744,7 +720,7 @@ describe("zenrows adapter", () => {
       );
     }) as typeof fetch;
 
-    const { adapter, store, registry, router } = setupZenRows(fetchImpl);
+    const { adapter, app, db } = await setupZenRows(fetchImpl);
     const ctx = { requestId: "req-1", timeoutMs: 2000, fetchImpl };
 
     const okRes = await adapter.validateCredential(
@@ -782,12 +758,6 @@ describe("zenrows adapter", () => {
       },
     ]);
 
-    const app = await buildApp({
-      store,
-      registry,
-      router,
-      settings: { defaultPolicy: "auto" },
-    });
     const failed = await app.inject({
       method: "POST",
       url: "/v1/tools/scrape",
@@ -797,8 +767,9 @@ describe("zenrows adapter", () => {
       },
     });
     expect(failed.statusCode).toBe(429);
-    expect(JSON.stringify(failed.json())).not.toContain("zr-secret-token-xyz");
-    expect(JSON.stringify(store.listRequestLogs(10))).not.toContain(
+    expect(failed.body).not.toContain("zr-secret-token-xyz");
+    const fresh = await reloadTestStore(db);
+    expect(JSON.stringify(fresh.listRequestLogs(10))).not.toContain(
       "zr-secret-token-xyz",
     );
   });
@@ -831,21 +802,8 @@ describe("zenrows adapter", () => {
       );
     }) as typeof fetch;
 
-    const db = openTestDb();
-    const store = new SqliteStore(db);
-    const registry = new ProviderRegistry();
-    registry.register(adapter);
-    registry.register(new FirecrawlAdapter());
-    const router = new Router({
-      store,
-      registry,
-      defaultPolicy: "priority",
-      fetchImpl,
-      defaultBaseUrls: {
-        zenrows: "https://api.zenrows.com",
-        firecrawl: "https://api.firecrawl.dev",
-      },
-    });
+    const { db, sqlite } = createMockD1();
+    const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
     store.upsertProvider({
       id: "zenrows",
       displayName: "ZenRows",
@@ -873,13 +831,13 @@ describe("zenrows adapter", () => {
     store.createCredential({
       id: "cred-zr",
       accountId: "zr-main",
-      secretEncrypted: encryptSecret("zr-k"),
+      secretEncrypted: await testEncrypt("zr-k"),
       status: "active",
     });
     store.createCredential({
       id: "cred-fc",
       accountId: "fc-main",
-      secretEncrypted: encryptSecret("fc-k"),
+      secretEncrypted: await testEncrypt("fc-k"),
       status: "active",
     });
     store.upsertResource({
@@ -902,12 +860,14 @@ describe("zenrows adapter", () => {
       capabilities: ["web.scrape"],
       enabled: true,
     });
+    await store.flush(db);
 
-    const app = await buildApp({
+    const { app } = createWorkerApp({
+      db,
+      sqlite,
       store,
-      registry,
-      router,
-      settings: { defaultPolicy: "priority" },
+      fetchImpl,
+      defaultPolicy: "priority",
     });
     const res = await app.inject({
       method: "POST",
@@ -915,7 +875,9 @@ describe("zenrows adapter", () => {
       payload: { url: "https://x.test" },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.headers["x-router-via"]).toBe("firecrawl/web.scrape");
+    expect(res.headers["x-router-via"]).toBe("firecrawl/scrape");
     expect(calls).toBe(2);
+    void adapter;
+    void FirecrawlAdapter;
   });
 });

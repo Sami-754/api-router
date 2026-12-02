@@ -2,15 +2,23 @@
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "api-router",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-01",
+  "compatibility_date": "2026-12-02",
   "compatibility_flags": ["nodejs_compat"],
+  "placement": {
+    "mode": "smart"
+  },
+  "secrets": {
+    "required": ["MASTER_KEY", "ROUTER_API_KEY"]
+  },
   "observability": {
     "enabled": true,
     "logs": {
-      "enabled": true
+      "enabled": true,
+      "head_sampling_rate": 1
     },
     "traces": {
-      "enabled": true
+      "enabled": true,
+      "head_sampling_rate": 0.1
     }
   },
   "d1_databases": [

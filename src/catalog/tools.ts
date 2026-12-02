@@ -1,5 +1,4 @@
 import type { Store } from "../core/store.js";
-import type { ProviderRegistry } from "../provider-sdk/registry.js";
 import type { ProviderAdapter } from "../provider-sdk/types.js";
 import type { Capability } from "../shared/types.js";
 import { ExaAdapter } from "../adapters/exa.js";
@@ -19,15 +18,6 @@ export interface ToolProviderSpec {
   routes: ToolRouteSpec[];
 }
 
-export interface AdapterCatalogEntry {
-  id: string;
-  displayName: string;
-  baseUrl: string | null;
-  kind: "llm" | "tool";
-  capabilities: Capability[];
-}
-
-/** Providers whose adapters can be provisioned from a key without a boot restart. */
 export const TOOL_PROVIDERS: Record<string, ToolProviderSpec> = {
   exa: {
     id: "exa",
@@ -127,41 +117,4 @@ export function createToolAdapter(
   if (id === "firecrawl") return new FirecrawlAdapter(baseUrl);
   if (id === "zenrows") return new ZenRowsAdapter(baseUrl);
   return null;
-}
-
-/**
- * Runtime adapters plus known installable tool adapters (which have no
- * provider row until a key is added). Used by the Add page provider picker.
- */
-export function adapterCatalog(
-  registry: ProviderRegistry,
-): AdapterCatalogEntry[] {
-  const entries = new Map<string, AdapterCatalogEntry>();
-
-  for (const adapter of registry.list()) {
-    const tool = TOOL_PROVIDERS[adapter.id];
-    entries.set(adapter.id, {
-      id: adapter.id,
-      displayName: adapter.displayName,
-      baseUrl: tool?.baseUrl ?? null,
-      kind: tool ? "tool" : "llm",
-      capabilities: adapter.capabilities().map((item) => item.capability),
-    });
-  }
-
-  for (const tool of Object.values(TOOL_PROVIDERS)) {
-    if (entries.has(tool.id)) continue;
-    entries.set(tool.id, {
-      id: tool.id,
-      displayName: tool.displayName,
-      baseUrl: tool.baseUrl,
-      kind: "tool",
-      capabilities: [...new Set(tool.routes.map((route) => route.capability))],
-    });
-  }
-
-  return [...entries.values()].sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === "tool" ? -1 : 1;
-    return a.displayName.localeCompare(b.displayName);
-  });
 }

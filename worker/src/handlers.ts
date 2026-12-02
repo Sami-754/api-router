@@ -2,24 +2,27 @@
 // Reuses core Router, policies, quota engine, adapters, and Zod schemas.
 
 import { z } from "zod";
+import { syncProviderModels } from "../../src/catalog/models.js";
 import { RouterError } from "../../src/core/router.js";
 import type {
+  NormalizedChatMessage,
   NormalizedChatRequest,
   NormalizedRequest,
   StreamChunk,
 } from "../../src/provider-sdk/types.js";
-import { syncProviderModels } from "../../src/server/free-models.js";
 import {
   parseModelString,
   routingHintsFromHeaders,
 } from "../../src/shared/model-string.js";
-import { newId } from "../../src/shared/redact.js";
+import { newId, nowIso } from "../../src/shared/redact.js";
 import {
   chatCompletionsSchema,
   crawlRequestSchema,
   credentialPatchSchema,
   extractRequestSchema,
   mapRequestSchema,
+  policySchema,
+  providerPatchSchema,
   quotaWindowSchema,
   scrapeRequestSchema,
   searchRequestSchema,
@@ -30,9 +33,9 @@ import type {
   RoutingHint,
   RoutingPolicyName,
 } from "../../src/shared/types.js";
-import { createWorkerRouter } from "./catalog.js";
+import { createWorkerRouter, validateWorkerBaseUrl } from "./catalog.js";
 import { maskSecretHint, requireMasterKey, verifyApiKey } from "./crypto.js";
-import { D1SnapshotStore } from "./d1-store.js";
+import { D1SnapshotStore, mapRequestLogRow } from "./d1-store.js";
 import type { WorkerEnv } from "./env.js";
 import { importJsonSchema, importKeysIntoStore } from "./importer.js";
 
@@ -44,6 +47,8 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
     "Authorization, Content-Type, X-API-Key, X-Router-Provider, X-Router-Account, X-Router-Credential, X-Router-Policy",
+  "Access-Control-Expose-Headers":
+    "X-Router-Via, X-Router-Policy, X-Router-Attempts, X-Router-Request-ID",
 };
 
 const responsesSchema = z
@@ -82,32 +87,80 @@ const responsesSchema = z
         credential: z.string().optional().nullable(),
         policy: z.string().optional().nullable(),
         allowCrossProviderFallback: z.boolean().optional().nullable(),
+        estimatedCost: z.number().nonnegative().optional().nullable(),
       })
       .optional(),
   })
   .passthrough();
 
-const messagesSchema = z.object({
-  model: z.string().min(1).max(512),
-  messages: z
-    .array(
-      z.object({
-        role: z.string().min(1),
-        content: z.union([
-          z.string(),
-          z.array(z.object({ type: z.string() }).passthrough()),
-        ]),
-      }),
-    )
-    .min(1)
-    .max(500),
-  system: z
-    .union([z.string(), z.array(z.object({ type: z.string() }).passthrough())])
-    .optional(),
-  max_tokens: z.number().int().positive().max(1_000_000),
-  temperature: z.number().min(0).max(2).optional(),
-  stream: z.boolean().optional(),
-});
+const messagesSchema = z
+  .object({
+    model: z.string().min(1).max(512),
+    messages: z
+      .array(
+        z.object({
+          role: z.string().min(1),
+          content: z.union([
+            z.string(),
+            z.array(z.object({ type: z.string() }).passthrough()),
+          ]),
+        }),
+      )
+      .min(1)
+      .max(500),
+    system: z
+      .union([
+        z.string(),
+        z.array(z.object({ type: z.string() }).passthrough()),
+      ])
+      .optional(),
+    max_tokens: z.number().int().positive().max(1_000_000),
+    temperature: z.number().min(0).max(2).optional(),
+    top_p: z.number().min(0).max(1).optional(),
+    stop_sequences: z.array(z.string()).max(16).optional(),
+    tools: z.array(z.record(z.unknown())).optional(),
+    tool_choice: z.record(z.unknown()).optional(),
+    stream: z.boolean().optional(),
+  })
+  .passthrough();
+
+const simulateSchema = z
+  .object({
+    model: z.string().min(1).max(512).optional(),
+    resource: z.string().min(1).max(256).optional(),
+    capability: z
+      .enum([
+        "llm.chat",
+        "llm.responses",
+        "llm.tools",
+        "llm.vision",
+        "llm.embeddings",
+        "web.search",
+        "web.extract",
+        "web.scrape",
+        "web.crawl",
+        "web.map",
+      ])
+      .optional(),
+    policy: policySchema.optional(),
+    provider: z.string().min(1).optional().nullable(),
+    account: z.string().min(1).optional().nullable(),
+    credential: z.string().min(1).optional().nullable(),
+    allowCrossProviderFallback: z.boolean().optional().nullable(),
+    requestedTokens: z.number().int().positive().optional().nullable(),
+    estimatedCost: z.number().nonnegative().optional().nullable(),
+  })
+  .refine((v) => Boolean(v.model || v.resource), {
+    message: "either `model` or `resource` is required",
+  });
+
+const syncModelsSchema = z
+  .object({
+    providers: z.array(z.string().min(1).max(64)).max(50).optional(),
+    skipProprietary: z.boolean().optional(),
+    freeOnlyProviders: z.array(z.string().min(1).max(64)).max(50).optional(),
+  })
+  .optional();
 
 function json(
   body: unknown,
@@ -132,6 +185,22 @@ function headersRecord(headers: Headers): Record<string, string> {
   return out;
 }
 
+function decodeSegment(
+  raw: string,
+): { ok: true; value: string } | { ok: false; response: Response } {
+  try {
+    return { ok: true, value: decodeURIComponent(raw) };
+  } catch {
+    return {
+      ok: false,
+      response: openAIErrorJson(400, "malformed URL path encoding", {
+        code: "invalid_request",
+      }),
+    };
+  }
+}
+
+/** Stream-bounded JSON body reader that enforces `maxBytes` even without Content-Length. */
 async function readJsonBody(
   request: Request,
   maxBytes = MAX_BODY_BYTES,
@@ -152,24 +221,45 @@ async function readJsonBody(
       ),
     };
   }
-  const text = await request.text();
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
-    return {
-      ok: false,
-      response: json(
-        {
-          error: {
-            message: `request body exceeds ${maxBytes} bytes`,
-            type: "invalid_request",
-            code: 413,
-          },
-        },
-        413,
-      ),
-    };
+
+  let text = "";
+  if (request.body) {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          text += decoder.decode();
+          break;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            response: json(
+              {
+                error: {
+                  message: `request body exceeds ${maxBytes} bytes`,
+                  type: "invalid_request",
+                  code: 413,
+                },
+              },
+              413,
+            ),
+          };
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
+
   try {
-    return { ok: true, data: text ? JSON.parse(text) : {} };
+    return { ok: true, data: text.trim() ? JSON.parse(text) : {} };
   } catch {
     return {
       ok: false,
@@ -245,7 +335,9 @@ function anthropicError(e: unknown): Response {
         ? "rate_limit_error"
         : e.statusCode === 401
           ? "authentication_error"
-          : "api_error";
+          : e.statusCode >= 400 && e.statusCode < 500
+            ? "invalid_request_error"
+            : "api_error";
     return json(
       { type: "error", error: { type, message: e.message } },
       e.statusCode,
@@ -328,18 +420,8 @@ function translateResponsesTools(
 function translateResponsesInput(
   input: string | Array<Record<string, unknown>> | undefined,
   instructions?: string | null,
-): Array<{
-  role: string;
-  content: string | unknown[] | null;
-  tool_calls?: unknown[];
-  tool_call_id?: string;
-}> {
-  const messages: Array<{
-    role: string;
-    content: string | unknown[] | null;
-    tool_calls?: unknown[];
-    tool_call_id?: string;
-  }> = [];
+): NormalizedChatMessage[] {
+  const messages: NormalizedChatMessage[] = [];
   if (instructions) {
     messages.push({ role: "system", content: instructions });
   }
@@ -415,36 +497,152 @@ function toText(
     .join("");
 }
 
+function translateAnthropicTools(
+  tools?: Array<Record<string, unknown>>,
+): unknown[] | undefined {
+  if (!tools || tools.length === 0) return undefined;
+  return tools.map((t) => ({
+    type: "function",
+    function: {
+      name: String(t.name ?? ""),
+      ...(typeof t.description === "string"
+        ? { description: t.description }
+        : {}),
+      ...(t.input_schema ? { parameters: t.input_schema } : {}),
+    },
+  }));
+}
+
+function translateAnthropicToolChoice(
+  tc?: Record<string, unknown>,
+): unknown | undefined {
+  if (!tc) return undefined;
+  const type = String(tc.type ?? "");
+  if (type === "auto") return "auto";
+  if (type === "any") return "required";
+  if (type === "none") return "none";
+  if (type === "tool" && typeof tc.name === "string") {
+    return { type: "function", function: { name: tc.name } };
+  }
+  return undefined;
+}
+
+function translateAnthropicMessages(
+  system:
+    string | Array<{ type: string } & Record<string, unknown>> | undefined,
+  rawMessages: Array<{
+    role: string;
+    content: string | Array<{ type: string } & Record<string, unknown>>;
+  }>,
+): NormalizedChatMessage[] {
+  const out: NormalizedChatMessage[] = [];
+  if (system) {
+    out.push({
+      role: "system",
+      content: typeof system === "string" ? system : toText(system),
+    });
+  }
+  for (const m of rawMessages) {
+    if (typeof m.content === "string") {
+      out.push({ role: m.role, content: m.content });
+      continue;
+    }
+    const textParts: string[] = [];
+    const toolCalls: unknown[] = [];
+    const toolResults: NormalizedChatMessage[] = [];
+    for (const block of m.content) {
+      if (block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      } else if (block.type === "tool_use") {
+        toolCalls.push({
+          id: String(block.id ?? newId("call")),
+          type: "function",
+          function: {
+            name: String(block.name ?? ""),
+            arguments:
+              typeof block.input === "string"
+                ? block.input
+                : JSON.stringify(block.input ?? {}),
+          },
+        });
+      } else if (block.type === "tool_result") {
+        const resContent = block.content;
+        const text =
+          typeof resContent === "string"
+            ? resContent
+            : Array.isArray(resContent)
+              ? toText(
+                  resContent as Array<
+                    { type: string } & Record<string, unknown>
+                  >,
+                )
+              : JSON.stringify(resContent ?? "");
+        toolResults.push({
+          role: "tool",
+          tool_call_id: String(block.tool_use_id ?? ""),
+          content: text,
+        });
+      }
+    }
+    if (toolCalls.length > 0) {
+      out.push({
+        role: m.role,
+        content: textParts.length > 0 ? textParts.join("") : null,
+        tool_calls: toolCalls,
+      });
+    } else if (textParts.length > 0 || toolResults.length === 0) {
+      out.push({ role: m.role, content: textParts.join("") });
+    }
+    for (const tr of toolResults) out.push(tr);
+  }
+  return out;
+}
+
+function safeJsonParseObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { value: parsed };
+  } catch {
+    return {};
+  }
+}
+
+interface SseHelpers {
+  /** Write one SSE frame; returns `false` if client disconnected. */
+  send: (line: string) => Promise<boolean>;
+  isCancelled: () => boolean;
+}
+
 function sseStreamResponse(
   headers: Record<string, string>,
   ctx: ExecutionContext,
-  pump: (send: (line: string) => Promise<void>) => Promise<void>,
+  pump: (io: SseHelpers) => Promise<void>,
   onCancel?: () => void,
 ): Response {
   let cancelled = false;
-  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(
-    undefined,
-    undefined,
-    undefined,
-  );
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const enc = new TextEncoder();
   const writer = writable.getWriter();
 
-  // Monitor client disconnect via writer.closed if aborted downstream.
-  const send = async (line: string) => {
-    if (cancelled) return;
+  const send = async (line: string): Promise<boolean> => {
+    if (cancelled) return false;
     try {
       await writer.write(enc.encode(line));
+      return true;
     } catch {
       cancelled = true;
       onCancel?.();
+      return false;
     }
   };
 
   ctx.waitUntil(
     (async () => {
       try {
-        await pump(send);
+        await pump({ send, isCancelled: () => cancelled });
       } finally {
         try {
           await writer.close();
@@ -604,6 +802,10 @@ const TOOL_ROUTES: ToolRouteDef[] = [
 
 export interface WorkerHandlerDeps {
   fetchImpl?: typeof fetch;
+  /** Override stateless random key rotation (e.g. false for deterministic rotation tests). */
+  statelessRotation?: boolean;
+  /** Override router execution timeout (ms). */
+  timeoutMs?: number;
 }
 
 export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
@@ -674,13 +876,14 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
     const store = await D1SnapshotStore.loadForExecution(env.DB, masterKey, {
       resourceId: model.canonicalResourceId,
       logicalModel: model.logicalModel,
-      providerPin: model.providerPin,
+      providerPin: hint.provider,
+      allowCrossProviderFallback: hint.allowCrossProviderFallback,
       persistRequestLogs: persistLogsEnabled(env),
     });
 
     const resource =
       store.getResource(model.canonicalResourceId) ??
-      store.resolveResourceByModel(model.logicalModel, model.providerPin);
+      store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
       return json(
         {
@@ -724,6 +927,8 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
     const router = createWorkerRouter(store, {
       defaultPolicy: defaultPolicyOf(env),
       fetchImpl,
+      statelessRotation: deps.statelessRotation,
+      timeoutMs: deps.timeoutMs,
     });
 
     if (body.stream) {
@@ -738,7 +943,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           requestedTokens,
         });
       } catch (e) {
-        ctx.waitUntil(store.flush(env.DB));
+        ctx.waitUntil(store.flushQuietly(env.DB, requestId));
         return openAIError(e);
       }
 
@@ -748,14 +953,14 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       return sseStreamResponse(
         routerHeaders(outcome),
         ctx,
-        async (send) => {
+        async ({ send, isCancelled }) => {
           let fullText = "";
           let usage: StreamChunk["usage"];
           let lastFinish: string | null = null;
-          let aborted = false;
           let sentRole = false;
           try {
             for await (const chunk of outcome.stream) {
+              if (isCancelled()) break;
               fullText += chunk.delta;
               if (chunk.usage) usage = chunk.usage;
               if (chunk.finishReason) lastFinish = chunk.finishReason;
@@ -765,8 +970,10 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
                 sentRole = true;
               }
               if (chunk.delta) delta.content = chunk.delta;
+              if (chunk.reasoningDelta)
+                delta.reasoning_content = chunk.reasoningDelta;
               if (chunk.toolCalls?.length) delta.tool_calls = chunk.toolCalls;
-              await send(
+              const ok = await send(
                 `data: ${JSON.stringify({
                   id: sseId,
                   object: "chat.completion.chunk",
@@ -783,55 +990,62 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
                   ],
                 })}\n\n`,
               );
+              if (!ok) break;
             }
-            if (lastFinish == null) {
-              await send(
-                `data: ${JSON.stringify({
-                  id: sseId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: body.model,
-                  system_fingerprint: "fp_router",
-                  choices: [
-                    {
-                      index: 0,
-                      delta: {},
-                      logprobs: null,
-                      finish_reason: "stop",
-                    },
-                  ],
-                })}\n\n`,
-              );
-            }
-            if (includeUsage) {
-              const estPrompt = requestedTokens ?? 0;
-              const estCompletion = Math.ceil(fullText.length / 4);
-              await send(
-                `data: ${JSON.stringify({
-                  id: sseId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: body.model,
-                  system_fingerprint: "fp_router",
-                  choices: [],
-                  usage: usage
-                    ? {
-                        prompt_tokens: usage.promptTokens,
-                        completion_tokens: usage.completionTokens,
-                        total_tokens: usage.totalTokens,
-                      }
-                    : {
-                        prompt_tokens: estPrompt,
-                        completion_tokens: estCompletion,
-                        total_tokens: estPrompt + estCompletion,
+            if (!isCancelled()) {
+              if (lastFinish == null) {
+                await send(
+                  `data: ${JSON.stringify({
+                    id: sseId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: body.model,
+                    system_fingerprint: "fp_router",
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {},
+                        logprobs: null,
+                        finish_reason: "stop",
                       },
-                })}\n\n`,
-              );
+                    ],
+                  })}\n\n`,
+                );
+              }
+              if (includeUsage) {
+                const estPrompt = requestedTokens ?? 0;
+                const estCompletion = Math.ceil(fullText.length / 4);
+                await send(
+                  `data: ${JSON.stringify({
+                    id: sseId,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: body.model,
+                    system_fingerprint: "fp_router",
+                    choices: [],
+                    usage: usage
+                      ? {
+                          prompt_tokens: usage.promptTokens,
+                          completion_tokens: usage.completionTokens,
+                          total_tokens: usage.totalTokens,
+                        }
+                      : {
+                          prompt_tokens: estPrompt,
+                          completion_tokens: estCompletion,
+                          total_tokens: estPrompt + estCompletion,
+                        },
+                  })}\n\n`,
+                );
+              }
+              await send("data: [DONE]\n\n");
             }
-            await send("data: [DONE]\n\n");
-            outcome.finish({ fullText, usage, aborted });
+            outcome.finish({
+              fullText,
+              usage,
+              aborted: false,
+              clientAborted: isCancelled(),
+            });
           } catch (err) {
-            aborted = true;
             outcome.finish({
               fullText,
               usage,
@@ -839,7 +1053,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               error: err instanceof Error ? err.message : String(err),
             });
           } finally {
-            await store.flush(env.DB);
+            await store.flushQuietly(env.DB, requestId);
           }
         },
         () => outcome.cancel?.(),
@@ -858,7 +1072,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       if (outcome.response.kind !== "llm.chat") {
         throw new Error("adapter returned wrong response kind");
       }
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       const chat = outcome.response.body;
       return json(
         {
@@ -900,7 +1114,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         routerHeaders(outcome),
       );
     } catch (e) {
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       return openAIError(e);
     }
   }
@@ -949,6 +1163,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
     }
 
     const headerHints = routingHintsFromHeaders(headersRecord(request.headers));
+    const estimated = estimateRequestTokens(messages, b.max_output_tokens);
     const hint: RoutingHint = {
       provider:
         b.routing?.provider ??
@@ -962,18 +1177,20 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           headerHints.policy ??
           defaultPolicyOf(env)) as RoutingPolicyName) ?? null,
       allowCrossProviderFallback: b.routing?.allowCrossProviderFallback ?? null,
+      estimatedCost: b.routing?.estimatedCost ?? estimated ?? null,
     };
 
     const masterKey = requireMasterKey(env.MASTER_KEY);
     const store = await D1SnapshotStore.loadForExecution(env.DB, masterKey, {
       resourceId: model.canonicalResourceId,
       logicalModel: model.logicalModel,
-      providerPin: model.providerPin,
+      providerPin: hint.provider,
+      allowCrossProviderFallback: hint.allowCrossProviderFallback,
       persistRequestLogs: persistLogsEnabled(env),
     });
     const resource =
       store.getResource(model.canonicalResourceId) ??
-      store.resolveResourceByModel(model.logicalModel, model.providerPin);
+      store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
       return openAIErrorJson(
         404,
@@ -982,7 +1199,6 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       );
     }
 
-    const estimated = estimateRequestTokens(messages, b.max_output_tokens);
     const responseFormat =
       b.text?.format && typeof b.text.format === "object"
         ? b.text.format
@@ -1006,6 +1222,8 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
     const router = createWorkerRouter(store, {
       defaultPolicy: defaultPolicyOf(env),
       fetchImpl,
+      statelessRotation: deps.statelessRotation,
+      timeoutMs: deps.timeoutMs,
     });
 
     if (b.stream) {
@@ -1020,7 +1238,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           requestedTokens: estimated,
         });
       } catch (e) {
-        ctx.waitUntil(store.flush(env.DB));
+        ctx.waitUntil(store.flushQuietly(env.DB, requestId));
         return openAIError(e);
       }
       const rid = `resp_${outcome.requestId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 24)}`;
@@ -1029,12 +1247,23 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       return sseStreamResponse(
         routerHeaders(outcome),
         ctx,
-        async (send) => {
+        async ({ send, isCancelled }) => {
           let fullText = "";
           let usage: StreamChunk["usage"];
-          const sseEvent = async (type: string, payload: unknown) => {
-            await send(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`);
-          };
+          let nextOutputIndex = 0;
+          let messageOutputIndex: number | null = null;
+          const toolCalls = new Map<
+            number,
+            {
+              outputIndex: number;
+              itemId: string;
+              callId: string;
+              name: string;
+              arguments: string;
+            }
+          >();
+          const sseEvent = async (type: string, payload: unknown) =>
+            send(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`);
           const baseResponse = (
             status: "in_progress" | "completed",
             output: unknown[] = [],
@@ -1059,6 +1288,29 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
                 }
               : null,
           });
+          const ensureMessageStarted = async () => {
+            if (messageOutputIndex !== null) return true;
+            messageOutputIndex = nextOutputIndex++;
+            const ok1 = await sseEvent("response.output_item.added", {
+              type: "response.output_item.added",
+              output_index: messageOutputIndex,
+              item: {
+                type: "message",
+                id: msgId,
+                status: "in_progress",
+                role: "assistant",
+                content: [],
+              },
+            });
+            if (!ok1) return false;
+            return sseEvent("response.content_part.added", {
+              type: "response.content_part.added",
+              item_id: msgId,
+              output_index: messageOutputIndex,
+              content_index: 0,
+              part: { type: "output_text", text: "", annotations: [] },
+            });
+          };
           try {
             await sseEvent("response.created", {
               type: "response.created",
@@ -1068,70 +1320,160 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               type: "response.in_progress",
               response: baseResponse("in_progress"),
             });
-            await sseEvent("response.output_item.added", {
-              type: "response.output_item.added",
-              output_index: 0,
-              item: {
-                type: "message",
-                id: msgId,
-                status: "in_progress",
-                role: "assistant",
-                content: [],
-              },
-            });
-            await sseEvent("response.content_part.added", {
-              type: "response.content_part.added",
-              item_id: msgId,
-              output_index: 0,
-              content_index: 0,
-              part: { type: "output_text", text: "", annotations: [] },
-            });
             for await (const chunk of outcome.stream) {
-              fullText += chunk.delta;
+              if (isCancelled()) break;
               if (chunk.usage) usage = chunk.usage;
               if (chunk.delta) {
-                await sseEvent("response.output_text.delta", {
+                fullText += chunk.delta;
+                if (!(await ensureMessageStarted())) break;
+                const ok = await sseEvent("response.output_text.delta", {
                   type: "response.output_text.delta",
                   item_id: msgId,
-                  output_index: 0,
+                  output_index: messageOutputIndex,
                   content_index: 0,
                   delta: chunk.delta,
                 });
+                if (!ok) break;
+              }
+              if (chunk.toolCalls?.length) {
+                for (const rawTc of chunk.toolCalls) {
+                  const tc = rawTc as {
+                    index?: number;
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  };
+                  const idx = typeof tc.index === "number" ? tc.index : 0;
+                  let state = toolCalls.get(idx);
+                  if (!state) {
+                    state = {
+                      outputIndex: nextOutputIndex++,
+                      itemId: `fc_${newId("item")}`,
+                      callId: tc.id ?? newId("call"),
+                      name: tc.function?.name ?? "",
+                      arguments: "",
+                    };
+                    toolCalls.set(idx, state);
+                    const ok = await sseEvent("response.output_item.added", {
+                      type: "response.output_item.added",
+                      output_index: state.outputIndex,
+                      item: {
+                        type: "function_call",
+                        id: state.itemId,
+                        call_id: state.callId,
+                        name: state.name,
+                        arguments: "",
+                        status: "in_progress",
+                      },
+                    });
+                    if (!ok) break;
+                  } else {
+                    if (tc.id && !state.callId) state.callId = tc.id;
+                    if (tc.function?.name) state.name += tc.function.name;
+                  }
+                  const argDelta = tc.function?.arguments ?? "";
+                  if (argDelta) {
+                    state.arguments += argDelta;
+                    const ok = await sseEvent(
+                      "response.function_call_arguments.delta",
+                      {
+                        type: "response.function_call_arguments.delta",
+                        item_id: state.itemId,
+                        output_index: state.outputIndex,
+                        delta: argDelta,
+                      },
+                    );
+                    if (!ok) break;
+                  }
+                }
               }
             }
-            await sseEvent("response.output_text.done", {
-              type: "response.output_text.done",
-              item_id: msgId,
-              output_index: 0,
-              content_index: 0,
-              text: fullText,
+            if (!isCancelled()) {
+              const completedItems: Array<{
+                outputIndex: number;
+                item: Record<string, unknown>;
+              }> = [];
+              if (messageOutputIndex === null && toolCalls.size === 0) {
+                await ensureMessageStarted();
+              }
+              if (messageOutputIndex !== null) {
+                await sseEvent("response.output_text.done", {
+                  type: "response.output_text.done",
+                  item_id: msgId,
+                  output_index: messageOutputIndex,
+                  content_index: 0,
+                  text: fullText,
+                });
+                await sseEvent("response.content_part.done", {
+                  type: "response.content_part.done",
+                  item_id: msgId,
+                  output_index: messageOutputIndex,
+                  content_index: 0,
+                  part: {
+                    type: "output_text",
+                    text: fullText,
+                    annotations: [],
+                  },
+                });
+                const finalMsg = {
+                  type: "message",
+                  id: msgId,
+                  status: "completed",
+                  role: "assistant",
+                  content: [
+                    { type: "output_text", text: fullText, annotations: [] },
+                  ],
+                };
+                await sseEvent("response.output_item.done", {
+                  type: "response.output_item.done",
+                  output_index: messageOutputIndex,
+                  item: finalMsg,
+                });
+                completedItems.push({
+                  outputIndex: messageOutputIndex,
+                  item: finalMsg,
+                });
+              }
+              for (const state of toolCalls.values()) {
+                const finalArgs = state.arguments || "{}";
+                await sseEvent("response.function_call_arguments.done", {
+                  type: "response.function_call_arguments.done",
+                  item_id: state.itemId,
+                  output_index: state.outputIndex,
+                  arguments: finalArgs,
+                });
+                const finalCall = {
+                  type: "function_call",
+                  id: state.itemId,
+                  call_id: state.callId,
+                  name: state.name,
+                  arguments: finalArgs,
+                  status: "completed",
+                };
+                await sseEvent("response.output_item.done", {
+                  type: "response.output_item.done",
+                  output_index: state.outputIndex,
+                  item: finalCall,
+                });
+                completedItems.push({
+                  outputIndex: state.outputIndex,
+                  item: finalCall,
+                });
+              }
+              completedItems.sort((a, b) => a.outputIndex - b.outputIndex);
+              await sseEvent("response.completed", {
+                type: "response.completed",
+                response: baseResponse(
+                  "completed",
+                  completedItems.map((x) => x.item),
+                ),
+              });
+            }
+            outcome.finish({
+              fullText,
+              usage,
+              aborted: false,
+              clientAborted: isCancelled(),
             });
-            await sseEvent("response.content_part.done", {
-              type: "response.content_part.done",
-              item_id: msgId,
-              output_index: 0,
-              content_index: 0,
-              part: { type: "output_text", text: fullText, annotations: [] },
-            });
-            const finalItem = {
-              type: "message",
-              id: msgId,
-              status: "completed",
-              role: "assistant",
-              content: [
-                { type: "output_text", text: fullText, annotations: [] },
-              ],
-            };
-            await sseEvent("response.output_item.done", {
-              type: "response.output_item.done",
-              output_index: 0,
-              item: finalItem,
-            });
-            await sseEvent("response.completed", {
-              type: "response.completed",
-              response: baseResponse("completed", [finalItem]),
-            });
-            outcome.finish({ fullText, usage, aborted: false });
           } catch (err) {
             outcome.finish({
               fullText,
@@ -1140,7 +1482,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               error: err instanceof Error ? err.message : String(err),
             });
           } finally {
-            await store.flush(env.DB);
+            await store.flushQuietly(env.DB, requestId);
           }
         },
         () => outcome.cancel?.(),
@@ -1159,7 +1501,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       if (outcome.response.kind !== "llm.chat") {
         throw new Error("adapter returned wrong response kind");
       }
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       const choice = outcome.response.body.choices[0];
       const text = outcome.response.body.choices
         .map((c) => c.message.content ?? "")
@@ -1230,7 +1572,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         routerHeaders(outcome),
       );
     } catch (e) {
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       return openAIError(e);
     }
   }
@@ -1273,18 +1615,8 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       );
     }
 
-    const messages: Array<{ role: string; content: string }> = [];
-    if (b.system) {
-      messages.push({
-        role: "system",
-        content:
-          typeof b.system === "string" ? b.system : toText(b.system as never),
-      });
-    }
-    for (const m of b.messages) {
-      messages.push({ role: m.role, content: toText(m.content as never) });
-    }
-
+    const messages = translateAnthropicMessages(b.system, b.messages);
+    const estimated = estimateRequestTokens(messages, b.max_tokens);
     const headerHints = routingHintsFromHeaders(headersRecord(request.headers));
     const hint: RoutingHint = {
       provider: headerHints.provider ?? model.providerPin ?? null,
@@ -1293,18 +1625,19 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       policy:
         ((headerHints.policy ?? defaultPolicyOf(env)) as RoutingPolicyName) ??
         null,
+      estimatedCost: estimated,
     };
 
     const masterKey = requireMasterKey(env.MASTER_KEY);
     const store = await D1SnapshotStore.loadForExecution(env.DB, masterKey, {
       resourceId: model.canonicalResourceId,
       logicalModel: model.logicalModel,
-      providerPin: model.providerPin,
+      providerPin: hint.provider,
       persistRequestLogs: persistLogsEnabled(env),
     });
     const resource =
       store.getResource(model.canonicalResourceId) ??
-      store.resolveResourceByModel(model.logicalModel, model.providerPin);
+      store.resolveResourceByModel(model.logicalModel, hint.provider);
     if (!resource) {
       return json(
         {
@@ -1318,19 +1651,24 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       );
     }
 
-    const estimated = estimateRequestTokens(messages, b.max_tokens);
     const normalized: { kind: "llm.chat"; body: NormalizedChatRequest } = {
       kind: "llm.chat",
       body: {
         requestId,
         messages,
         temperature: b.temperature,
+        topP: b.top_p,
+        stop: b.stop_sequences,
         maxTokens: b.max_tokens,
+        tools: translateAnthropicTools(b.tools),
+        toolChoice: translateAnthropicToolChoice(b.tool_choice),
       },
     };
     const router = createWorkerRouter(store, {
       defaultPolicy: defaultPolicyOf(env),
       fetchImpl,
+      statelessRotation: deps.statelessRotation,
+      timeoutMs: deps.timeoutMs,
     });
 
     if (b.stream) {
@@ -1345,19 +1683,25 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           requestedTokens: estimated,
         });
       } catch (e) {
-        ctx.waitUntil(store.flush(env.DB));
+        ctx.waitUntil(store.flushQuietly(env.DB, requestId));
         return anthropicError(e);
       }
       const mid = `msg-${outcome.requestId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 24)}`;
       return sseStreamResponse(
         routerHeaders(outcome),
         ctx,
-        async (send) => {
+        async ({ send, isCancelled }) => {
           let fullText = "";
           let usage: StreamChunk["usage"];
-          const event = async (type: string, extra: unknown) => {
-            await send(`event: ${type}\ndata: ${JSON.stringify(extra)}\n\n`);
-          };
+          let finishReason: string | null = null;
+          let nextBlockIndex = 0;
+          let textBlockIndex: number | null = null;
+          const toolBlocks = new Map<
+            number,
+            { blockIndex: number; id: string; name: string }
+          >();
+          const event = async (type: string, extra: unknown) =>
+            send(`event: ${type}\ndata: ${JSON.stringify(extra)}\n\n`);
           try {
             await event("message_start", {
               type: "message_start",
@@ -1371,36 +1715,111 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
                 usage: { input_tokens: 0, output_tokens: 0 },
               },
             });
-            await event("content_block_start", {
-              type: "content_block_start",
-              index: 0,
-              content_block: { type: "text", text: "" },
-            });
             for await (const chunk of outcome.stream) {
-              fullText += chunk.delta;
+              if (isCancelled()) break;
               if (chunk.usage) usage = chunk.usage;
+              if (chunk.finishReason) finishReason = chunk.finishReason;
               if (chunk.delta) {
-                await event("content_block_delta", {
+                fullText += chunk.delta;
+                if (textBlockIndex === null) {
+                  textBlockIndex = nextBlockIndex++;
+                  await event("content_block_start", {
+                    type: "content_block_start",
+                    index: textBlockIndex,
+                    content_block: { type: "text", text: "" },
+                  });
+                }
+                const ok = await event("content_block_delta", {
                   type: "content_block_delta",
-                  index: 0,
+                  index: textBlockIndex,
                   delta: { type: "text_delta", text: chunk.delta },
                 });
+                if (!ok) break;
+              }
+              if (chunk.toolCalls?.length) {
+                for (const rawTc of chunk.toolCalls) {
+                  const tc = rawTc as {
+                    index?: number;
+                    id?: string;
+                    function?: { name?: string; arguments?: string };
+                  };
+                  const idx = typeof tc.index === "number" ? tc.index : 0;
+                  let block = toolBlocks.get(idx);
+                  if (!block) {
+                    block = {
+                      blockIndex: nextBlockIndex++,
+                      id: tc.id ?? newId("toolu"),
+                      name: tc.function?.name ?? "",
+                    };
+                    toolBlocks.set(idx, block);
+                    await event("content_block_start", {
+                      type: "content_block_start",
+                      index: block.blockIndex,
+                      content_block: {
+                        type: "tool_use",
+                        id: block.id,
+                        name: block.name,
+                        input: {},
+                      },
+                    });
+                  }
+                  if (tc.function?.arguments) {
+                    const ok = await event("content_block_delta", {
+                      type: "content_block_delta",
+                      index: block.blockIndex,
+                      delta: {
+                        type: "input_json_delta",
+                        partial_json: tc.function.arguments,
+                      },
+                    });
+                    if (!ok) break;
+                  }
+                }
               }
             }
-            await event("content_block_stop", {
-              type: "content_block_stop",
-              index: 0,
+            if (!isCancelled()) {
+              if (textBlockIndex === null && toolBlocks.size === 0) {
+                textBlockIndex = nextBlockIndex++;
+                await event("content_block_start", {
+                  type: "content_block_start",
+                  index: textBlockIndex,
+                  content_block: { type: "text", text: "" },
+                });
+              }
+              if (textBlockIndex !== null) {
+                await event("content_block_stop", {
+                  type: "content_block_stop",
+                  index: textBlockIndex,
+                });
+              }
+              for (const block of toolBlocks.values()) {
+                await event("content_block_stop", {
+                  type: "content_block_stop",
+                  index: block.blockIndex,
+                });
+              }
+              const stopReason =
+                toolBlocks.size > 0 || finishReason === "tool_calls"
+                  ? "tool_use"
+                  : finishReason === "length"
+                    ? "max_tokens"
+                    : "end_turn";
+              await event("message_delta", {
+                type: "message_delta",
+                delta: { stop_reason: stopReason },
+                usage: {
+                  output_tokens:
+                    usage?.completionTokens ?? Math.ceil(fullText.length / 4),
+                },
+              });
+              await event("message_stop", { type: "message_stop" });
+            }
+            outcome.finish({
+              fullText,
+              usage,
+              aborted: false,
+              clientAborted: isCancelled(),
             });
-            await event("message_delta", {
-              type: "message_delta",
-              delta: { stop_reason: "end_turn" },
-              usage: {
-                output_tokens:
-                  usage?.completionTokens ?? Math.ceil(fullText.length / 4),
-              },
-            });
-            await event("message_stop", { type: "message_stop" });
-            outcome.finish({ fullText, usage, aborted: false });
           } catch (err) {
             outcome.finish({
               fullText,
@@ -1409,7 +1828,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               error: err instanceof Error ? err.message : String(err),
             });
           } finally {
-            await store.flush(env.DB);
+            await store.flushQuietly(env.DB, requestId);
           }
         },
         () => outcome.cancel?.(),
@@ -1428,20 +1847,45 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       if (outcome.response.kind !== "llm.chat") {
         throw new Error("adapter returned wrong response kind");
       }
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
+      const choice = outcome.response.body.choices[0];
       const text = outcome.response.body.choices
-        .map((c) => c.message.content)
+        .map((c) => c.message.content ?? "")
         .join("");
-      const finish = outcome.response.body.choices[0]?.finishReason;
+      const finish = choice?.finishReason;
       const u = outcome.response.body.usage;
+      const contentBlocks: unknown[] = [];
+      if (text || !choice?.message.tool_calls?.length) {
+        contentBlocks.push({ type: "text", text });
+      }
+      if (Array.isArray(choice?.message.tool_calls)) {
+        for (const rawTc of choice.message.tool_calls) {
+          const tc = rawTc as {
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          };
+          contentBlocks.push({
+            type: "tool_use",
+            id: tc.id ?? newId("toolu"),
+            name: tc.function?.name ?? "",
+            input: safeJsonParseObject(tc.function?.arguments ?? "{}"),
+          });
+        }
+      }
+      const stopReason =
+        choice?.message.tool_calls?.length || finish === "tool_calls"
+          ? "tool_use"
+          : finish === "length"
+            ? "max_tokens"
+            : "end_turn";
       return json(
         {
           id: `msg-${outcome.requestId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 24)}`,
           type: "message",
           role: "assistant",
           model: b.model,
-          content: [{ type: "text", text }],
-          stop_reason: finish === "length" ? "max_tokens" : "end_turn",
+          content: contentBlocks,
+          stop_reason: stopReason,
           usage: {
             input_tokens: u?.promptTokens ?? 0,
             output_tokens: u?.completionTokens ?? 0,
@@ -1459,7 +1903,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         routerHeaders(outcome),
       );
     } catch (e) {
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       return anthropicError(e);
     }
   }
@@ -1505,11 +1949,14 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
     const store = await D1SnapshotStore.loadForExecution(env.DB, masterKey, {
       resourceId: def.resourceId,
       providerPin: hint.provider,
+      allowCrossProviderFallback: hint.allowCrossProviderFallback,
       persistRequestLogs: persistLogsEnabled(env),
     });
     const router = createWorkerRouter(store, {
       defaultPolicy: defaultPolicyOf(env),
       fetchImpl,
+      statelessRotation: deps.statelessRotation,
+      timeoutMs: deps.timeoutMs,
     });
 
     try {
@@ -1520,7 +1967,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         hint,
         normalized: def.toNormalized(body, requestId),
       });
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       return json(
         {
           ...def.fromOutcome(outcome.response),
@@ -1536,7 +1983,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         routerHeaders(outcome),
       );
     } catch (e) {
-      ctx.waitUntil(store.flush(env.DB));
+      ctx.waitUntil(store.flushQuietly(env.DB, requestId));
       return openAIError(e);
     }
   }
@@ -1595,7 +2042,18 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         // -------- Public OpenAI / Protocol / Tool Routes --------
         if (pathname === "/v1/models" && request.method === "GET") {
           const rows = await env.DB.prepare(
-            "SELECT id, capabilities, created_at FROM resources WHERE kind = 'llm_model' ORDER BY id",
+            `SELECT r.id, r.capabilities, r.created_at
+             FROM resources r
+             WHERE r.kind = 'llm_model'
+               AND EXISTS (
+                 SELECT 1
+                 FROM provider_resources pr
+                 INNER JOIN providers p ON p.id = pr.provider_id AND p.enabled = 1
+                 INNER JOIN accounts a ON a.provider_id = p.id AND a.enabled = 1
+                 INNER JOIN credentials c ON c.account_id = a.id AND c.status = 'active'
+                 WHERE pr.resource_id = r.id AND pr.enabled = 1
+               )
+             ORDER BY r.id`,
           ).all<{ id: string; capabilities: string; created_at: string }>();
           return json({
             object: "list",
@@ -1610,9 +2068,9 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         }
 
         if (pathname.startsWith("/v1/models/") && request.method === "GET") {
-          const rawModel = decodeURIComponent(
-            pathname.slice("/v1/models/".length),
-          );
+          const decoded = decodeSegment(pathname.slice("/v1/models/".length));
+          if (!decoded.ok) return decoded.response;
+          const rawModel = decoded.value;
           let parsedModel;
           try {
             parsedModel = parseModelString(rawModel);
@@ -1622,11 +2080,50 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               code: "model_not_found",
             });
           }
-          const row = await env.DB.prepare(
+
+          let row = await env.DB.prepare(
             "SELECT id, capabilities, created_at FROM resources WHERE id = ? AND kind = 'llm_model'",
           )
             .bind(parsedModel.canonicalResourceId)
             .first<{ id: string; capabilities: string; created_at: string }>();
+
+          if (!row) {
+            const prMatch = await env.DB.prepare(
+              parsedModel.providerPin
+                ? "SELECT resource_id FROM provider_resources WHERE LOWER(upstream_id) = ? AND provider_id = ? AND enabled = 1 LIMIT 1"
+                : "SELECT resource_id FROM provider_resources WHERE LOWER(upstream_id) = ? AND enabled = 1 LIMIT 1",
+            )
+              .bind(
+                ...(parsedModel.providerPin
+                  ? [
+                      parsedModel.logicalModel.toLowerCase(),
+                      parsedModel.providerPin,
+                    ]
+                  : [parsedModel.logicalModel.toLowerCase()]),
+              )
+              .first<{ resource_id: string }>();
+            if (prMatch) {
+              row = await env.DB.prepare(
+                "SELECT id, capabilities, created_at FROM resources WHERE id = ? AND kind = 'llm_model'",
+              )
+                .bind(prMatch.resource_id)
+                .first<{
+                  id: string;
+                  capabilities: string;
+                  created_at: string;
+                }>();
+            }
+          }
+
+          if (row && parsedModel.providerPin) {
+            const mapped = await env.DB.prepare(
+              "SELECT 1 FROM provider_resources WHERE resource_id = ? AND provider_id = ? AND enabled = 1 LIMIT 1",
+            )
+              .bind(row.id, parsedModel.providerPin)
+              .first();
+            if (!mapped) row = null;
+          }
+
           if (!row) {
             return openAIErrorJson(404, `model '${rawModel}' not found`, {
               param: "model",
@@ -1661,7 +2158,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           }
         }
 
-        // -------- Admin / Key-Sync Routes --------
+        // -------- Admin / Key-Sync / Observability Routes --------
         if (
           pathname === "/api/admin/import-json" &&
           request.method === "POST"
@@ -1723,18 +2220,188 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           pathname === "/api/admin/sync-models" &&
           request.method === "POST"
         ) {
+          const bodyRes = await readJsonBody(request);
+          if (!bodyRes.ok) return bodyRes.response;
+          const parsed = syncModelsSchema.safeParse(bodyRes.data);
+          if (!parsed.success) {
+            return json(
+              {
+                error: {
+                  message: parsed.error.issues[0]?.message ?? "invalid payload",
+                  code: 400,
+                },
+              },
+              400,
+            );
+          }
           const masterKey = requireMasterKey(env.MASTER_KEY);
           const store = await D1SnapshotStore.loadAll(env.DB, {
             masterKey,
-            decryptCredentials: true,
           });
           const summary = await syncProviderModels({
             store,
             fetchImpl,
-            decryptSecret: store.getDecryptedSecret,
+            decryptSecret: store.decryptSecret,
+            providers: parsed.data?.providers,
+            skipProprietary: parsed.data?.skipProprietary,
+            freeOnlyProviders: parsed.data?.freeOnlyProviders,
           });
           await store.flush(env.DB);
+          console.log(
+            JSON.stringify({
+              event: "admin.sync_models",
+              requestId,
+              mapped: summary.mapped,
+              pruned: summary.pruned,
+              skipped: summary.skipped,
+            }),
+          );
           return json({ ok: true, ...summary });
+        }
+
+        if (pathname === "/api/admin/simulate" && request.method === "POST") {
+          const bodyRes = await readJsonBody(request);
+          if (!bodyRes.ok) return bodyRes.response;
+          const parsed = simulateSchema.safeParse(bodyRes.data);
+          if (!parsed.success) {
+            return json(
+              {
+                error: {
+                  message: parsed.error.issues[0]?.message ?? "invalid request",
+                  code: 400,
+                },
+              },
+              400,
+            );
+          }
+          const b = parsed.data;
+          let resourceId = b.resource ?? "";
+          let logicalModel: string | undefined;
+          let parsedPin: string | null = null;
+          if (b.model) {
+            try {
+              const pm = parseModelString(b.model);
+              resourceId = pm.canonicalResourceId;
+              logicalModel = pm.logicalModel;
+              parsedPin = pm.providerPin;
+            } catch (e) {
+              return json(
+                {
+                  error: {
+                    message: e instanceof Error ? e.message : String(e),
+                    code: 400,
+                  },
+                },
+                400,
+              );
+            }
+          }
+          const capability: Capability =
+            b.capability ??
+            (resourceId.startsWith("web.")
+              ? (resourceId as Capability)
+              : "llm.chat");
+          const hint: RoutingHint = {
+            provider: b.provider ?? parsedPin ?? null,
+            account: b.account ?? null,
+            credential: b.credential ?? null,
+            policy: (b.policy ?? defaultPolicyOf(env)) as RoutingPolicyName,
+            allowCrossProviderFallback: b.allowCrossProviderFallback ?? null,
+            estimatedCost: b.estimatedCost ?? b.requestedTokens ?? null,
+          };
+          const store = await D1SnapshotStore.loadForExecution(
+            env.DB,
+            undefined,
+            {
+              resourceId,
+              logicalModel,
+              providerPin: hint.provider,
+              allowCrossProviderFallback: hint.allowCrossProviderFallback,
+              persistRequestLogs: false,
+            },
+          );
+          const resolvedResource =
+            store.getResource(resourceId) ??
+            (logicalModel
+              ? store.resolveResourceByModel(logicalModel, hint.provider)
+              : undefined);
+          if (!resolvedResource) {
+            return json(
+              {
+                error: {
+                  message: `unknown resource: ${b.model ?? b.resource}`,
+                  code: 404,
+                },
+              },
+              404,
+            );
+          }
+          const router = createWorkerRouter(store, {
+            defaultPolicy: defaultPolicyOf(env),
+            fetchImpl,
+            statelessRotation: false,
+          });
+          const result = router.candidates(
+            resolvedResource.id,
+            capability,
+            hint,
+            b.requestedTokens ?? null,
+          );
+          return json({
+            ok: true,
+            resourceId: resolvedResource.id,
+            capability,
+            policy: router.resolvePolicy(hint),
+            eligible: result.eligible.map((c) => ({
+              routeId: c.route.routeId,
+              provider: c.route.providerId,
+              account: c.route.accountId,
+              credentialId: c.route.credentialId,
+              upstreamId: c.route.upstreamId,
+              score: +c.score.toFixed(4),
+              reason: c.reason,
+              details: c.details,
+            })),
+            filtered: result.filtered.map((f) => ({
+              routeId: f.route.routeId,
+              provider: f.route.providerId,
+              account: f.route.accountId,
+              credentialId: f.route.credentialId,
+              upstreamId: f.route.upstreamId,
+              reason: f.reason,
+            })),
+          });
+        }
+
+        if (pathname === "/api/admin/requests" && request.method === "GET") {
+          const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+          const limit = Number.isFinite(limitRaw)
+            ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
+            : 50;
+          const statusFilter = url.searchParams.get("status");
+          const providerFilter = url.searchParams
+            .get("provider")
+            ?.toLowerCase();
+          const clauses: string[] = [];
+          const params: Array<string | number> = [];
+          if (statusFilter === "success" || statusFilter === "error") {
+            clauses.push("status = ?");
+            params.push(statusFilter);
+          }
+          if (providerFilter) {
+            clauses.push("selected_provider_id = ?");
+            params.push(providerFilter);
+          }
+          const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+          const rows = await env.DB.prepare(
+            `SELECT * FROM request_logs ${where} ORDER BY created_at DESC LIMIT ?`,
+          )
+            .bind(...params, limit)
+            .all<Record<string, unknown>>();
+          return json({
+            ok: true,
+            requests: (rows.results ?? []).map(mapRequestLogRow),
+          });
         }
 
         if (pathname === "/api/admin/status" && request.method === "GET") {
@@ -1786,12 +2453,131 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
         }
 
         if (
+          pathname.startsWith("/api/admin/providers/") &&
+          request.method === "PATCH"
+        ) {
+          const decoded = decodeSegment(
+            pathname.slice("/api/admin/providers/".length),
+          );
+          if (!decoded.ok) return decoded.response;
+          const providerId = decoded.value.toLowerCase();
+          const bodyRes = await readJsonBody(request);
+          if (!bodyRes.ok) return bodyRes.response;
+          const parsed = providerPatchSchema.safeParse(bodyRes.data);
+          if (!parsed.success) {
+            return json(
+              {
+                error: {
+                  message: parsed.error.issues[0]?.message ?? "invalid patch",
+                  code: 400,
+                },
+              },
+              400,
+            );
+          }
+          if (parsed.data.baseUrl) {
+            try {
+              validateWorkerBaseUrl(parsed.data.baseUrl);
+            } catch (err) {
+              return json(
+                {
+                  error: {
+                    message: err instanceof Error ? err.message : String(err),
+                    code: 400,
+                  },
+                },
+                400,
+              );
+            }
+          }
+          const store = await D1SnapshotStore.loadAll(env.DB);
+          const existing = store.getProvider(providerId);
+          if (!existing) {
+            return json(
+              {
+                error: {
+                  message: `provider not found: ${providerId}`,
+                  code: 404,
+                },
+              },
+              404,
+            );
+          }
+          const updated = store.upsertProvider({
+            id: existing.id,
+            displayName: parsed.data.displayName ?? existing.displayName,
+            baseUrl:
+              parsed.data.baseUrl !== undefined
+                ? parsed.data.baseUrl
+                : existing.baseUrl,
+            enabled: parsed.data.enabled ?? existing.enabled,
+            priority: parsed.data.priority ?? existing.priority,
+            metadata: existing.metadata,
+          });
+          await store.flush(env.DB);
+          return json({ ok: true, provider: updated });
+        }
+
+        if (
+          pathname === "/api/admin/cooldowns/clear" &&
+          request.method === "POST"
+        ) {
+          const now = nowIso();
+          await env.DB.prepare(
+            "UPDATE health_snapshots SET cooldown_until = NULL, consecutive_failures = 0, updated_at = ? WHERE cooldown_until IS NOT NULL",
+          )
+            .bind(now)
+            .run();
+          return json({ ok: true, clearedAt: now });
+        }
+
+        if (
+          pathname.startsWith("/api/admin/keys/") &&
+          pathname.endsWith("/clear-cooldown") &&
+          request.method === "POST"
+        ) {
+          const rawId = pathname.slice(
+            "/api/admin/keys/".length,
+            -"/clear-cooldown".length,
+          );
+          const decoded = decodeSegment(rawId);
+          if (!decoded.ok) return decoded.response;
+          const credId = decoded.value;
+          const bodyRes = await readJsonBody(request);
+          if (!bodyRes.ok) return bodyRes.response;
+          const reactivate = Boolean(
+            (bodyRes.data as { reactivate?: unknown } | null)?.reactivate,
+          );
+          const store = await D1SnapshotStore.loadAll(env.DB);
+          const existing = store.getCredential(credId);
+          if (!existing) {
+            return json(
+              { error: { message: `key not found: ${credId}`, code: 404 } },
+              404,
+            );
+          }
+          store.clearCooldown(credId);
+          if (reactivate && existing.status === "invalid") {
+            store.updateCredentialStatus(credId, "active");
+          }
+          await store.flush(env.DB);
+          const updated = store.getCredential(credId)!;
+          return json({
+            ok: true,
+            credentialId: credId,
+            status: updated.status,
+          });
+        }
+
+        if (
           pathname.startsWith("/api/admin/keys/") &&
           (request.method === "PATCH" || request.method === "DELETE")
         ) {
-          const credId = decodeURIComponent(
+          const decoded = decodeSegment(
             pathname.slice("/api/admin/keys/".length),
           );
+          if (!decoded.ok) return decoded.response;
+          const credId = decoded.value;
           if (!credId) {
             return json(
               { error: { message: "missing key id", code: 400 } },
@@ -1882,9 +2668,11 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
           pathname.startsWith("/api/admin/quotas/") &&
           request.method === "DELETE"
         ) {
-          const quotaId = decodeURIComponent(
+          const decoded = decodeSegment(
             pathname.slice("/api/admin/quotas/".length),
           );
+          if (!decoded.ok) return decoded.response;
+          const quotaId = decoded.value;
           const store = await D1SnapshotStore.loadAll(env.DB);
           store.deleteQuotaWindow(quotaId);
           await store.flush(env.DB);
@@ -1936,6 +2724,7 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
       const logCutoff = new Date(
         Date.now() - 30 * 24 * 60 * 60 * 1000,
       ).toISOString();
+      const headerQuotaCutoff = nowIso();
       ctx.waitUntil(
         (async () => {
           try {
@@ -1946,12 +2735,16 @@ export function createWorkerHandler(deps: WorkerHandlerDeps = {}) {
               env.DB.prepare(
                 "DELETE FROM request_logs WHERE created_at < ?",
               ).bind(logCutoff),
+              env.DB.prepare(
+                "DELETE FROM quota_windows WHERE source = 'response_headers' AND reset_at IS NOT NULL AND reset_at < ?",
+              ).bind(headerQuotaCutoff),
             ]);
             console.log(
               JSON.stringify({
                 event: "cron.prune",
                 usageCutoff,
                 logCutoff,
+                headerQuotaCutoff,
               }),
             );
           } catch (err) {

@@ -1,60 +1,19 @@
-import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { openTestDb } from "./helpers.js";
-import { SqliteStore } from "../src/db/sqlite-store.js";
-import { ProviderRegistry } from "../src/provider-sdk/registry.js";
-import { TavilyAdapter } from "../src/adapters/tavily.js";
-import { Router } from "../src/core/router.js";
-import { buildApp } from "../src/server/app.js";
-import { createMcpServer } from "../src/server/mcp.js";
-import { encryptSecret } from "../src/shared/crypto.js";
-import type { FastifyInstance } from "fastify";
-
-process.env.MASTER_KEY ??= "test-master-key-0123456789abcdef0123456789";
-
-// Bridge MCP's fetch to a live Fastify app (no network, no secrets).
-function appFetch(app: FastifyInstance): typeof fetch {
-  return (async (url, init) => {
-    const u = new URL(String(url));
-    const res = await app.inject({
-      method: ((init as RequestInit)?.method ?? "GET") as "POST",
-      url: u.pathname,
-      payload: (init as RequestInit)?.body
-        ? JSON.parse(String((init as RequestInit).body))
-        : undefined,
-    });
-    return new Response(res.body, { status: res.statusCode });
-  }) as typeof fetch;
-}
+import { describe, expect, it } from "vitest";
+import { createMcpServer } from "../src/mcp.js";
+import { D1SnapshotStore } from "../worker/src/d1-store.js";
+import {
+  TEST_API_KEY,
+  TEST_MASTER_KEY,
+  createMockD1,
+  createWorkerApp,
+  testEncrypt,
+} from "./helpers.js";
 
 async function setupMcp() {
-  const db = openTestDb();
-  const store = new SqliteStore(db);
-  const registry = new ProviderRegistry();
-  registry.register(new TavilyAdapter());
-  const router = new Router({
-    store,
-    registry,
-    defaultPolicy: "auto",
-    maxAttempts: 4,
-    timeoutMs: 5000,
-    fetchImpl: (async () =>
-      new Response(
-        JSON.stringify({
-          results: [
-            {
-              title: "T hit",
-              url: "https://t.example/a",
-              content: "snippet",
-              score: 1,
-            },
-          ],
-        }),
-        { status: 200 },
-      )) as typeof fetch,
-    defaultBaseUrls: { tavily: "https://api.tavily.com" },
-  });
+  const { db, sqlite } = createMockD1();
+  const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
   store.upsertProvider({
     id: "tavily",
     displayName: "Tavily",
@@ -70,7 +29,7 @@ async function setupMcp() {
   store.createCredential({
     id: "cred-t-1",
     accountId: "tavily-main",
-    secretEncrypted: encryptSecret("k"),
+    secretEncrypted: await testEncrypt("k"),
     status: "active",
   });
   // Only web.search is mapped — scrape must report "not configured", proving
@@ -88,17 +47,46 @@ async function setupMcp() {
     capabilities: ["web.search"],
     enabled: true,
   });
-  const app = await buildApp({
-    store,
-    registry,
-    router,
-    settings: { defaultPolicy: "auto" },
-    fetchImpl: undefined,
+  await store.flush(db);
+
+  const { app } = createWorkerApp({
+    db,
+    sqlite,
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              title: "T hit",
+              url: "https://t.example/a",
+              content: "snippet",
+              score: 1,
+            },
+          ],
+        }),
+        { status: 200 },
+      )) as typeof fetch,
   });
 
+  const workerFetch: typeof fetch = (async (url, init) => {
+    const u = new URL(String(url));
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => {
+      headers[k] = v;
+    });
+    const res = await app.inject({
+      method: (init?.method ?? "GET") as string,
+      url: u.pathname,
+      headers,
+      payload: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(res.body, { status: res.statusCode });
+  }) as typeof fetch;
+
   const server = createMcpServer({
-    routerUrl: "http://router.test",
-    fetchImpl: appFetch(app),
+    routerUrl: "https://worker.test",
+    apiKey: TEST_API_KEY,
+    fetchImpl: workerFetch,
   });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "0.0.0" });

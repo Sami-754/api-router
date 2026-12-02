@@ -1,41 +1,51 @@
 # API Router
 
-Self-hosted, quota-aware API router across multiple LLM and web-tool providers, accounts, credentials, and endpoints.
-
-Runs both as a **local Node + SQLite + React dashboard** service and as a **Cloudflare Worker + Cloudflare D1** edge endpoint sharing the exact same routing core.
+Self-hosted, quota-aware API router running on **Cloudflare Workers + Cloudflare D1** across multiple LLM and web-tool providers, accounts, credentials, and endpoints.
 
 ---
 
 ## Features
 
-- **OpenAI-compatible API**: `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/chat/completions` (sync + SSE streaming, tool calls, `response_format`), `POST /v1/responses` (n8n v2 default compatible), and `POST /v1/messages` (Anthropic shim).
-- **Exact provider control & auto-routing**:
-  - `"openai/gpt-oss-20b"` — auto-route across eligible providers/keys
+- **OpenAI-compatible & multi-protocol LLM API**:
+  - `GET /v1/models` (routable models only) & `GET /v1/models/:id`
+  - `POST /v1/chat/completions` (sync + SSE streaming, tool calls, `reasoning_content`, `response_format`, `stream_options.include_usage`)
+  - `POST /v1/responses` (OpenAI Responses API + n8n v2 compatible, sync + SSE streaming including streamed `function_call` tool calls)
+  - `POST /v1/messages` (Anthropic Messages API shim with `tool_use`/`tool_result` support, sync + SSE streaming)
+- **Exact provider control & smart auto-routing**:
+  - `"openai/gpt-oss-20b"` — auto-route across eligible providers and keys
   - `"groq::openai/gpt-oss-20b"` — pin to a specific provider (`::` preserves `/` in model IDs)
-  - `"auto:free"` — route across enabled free-tier models
-- **Quota & health orchestration**: per-key cooldowns, automatic failover across keys/providers, live rolling/calendar rate limits, and pluggable policies (`auto`, `burn`, `preserve`, `fast`, `reliable`, `cheap`, `priority`).
-- **Web tools**: `POST /v1/tools/{search,scrape,extract,crawl,map}` across Exa, Tavily, Firecrawl, and ZenRows, plus a stdio MCP wrapper (`pnpm mcp`).
-- **Encrypted credential vault**: AES-256-GCM at rest (`MASTER_KEY`), secret redaction in logs/errors, SSRF-validated custom base URLs.
+  - `"auto:free"` — virtual alias fanning out across enabled free-tier models
+- **Adaptive quota, health & failover engine**:
+  - Parses live `Retry-After` and `x-ratelimit-*` headers automatically (`source: "response_headers"`)
+  - Persisted LRU key rotation across stateless Worker isolates (plus crypto-random burst tie-breaking)
+  - Provider-diversity outage failover (immediately jumps to alternate providers on 5xx/timeout/404/context overflow instead of walking every key of a dead upstream)
+  - Bounded exponential backoff on repeated outages and per-attempt timeout budgeting
+  - Pluggable policies: `auto`, `burn`, `preserve`, `fast`, `reliable`, `cheap` (free-tier + cost-aware), `priority`
+- **Web tools & MCP**: `POST /v1/tools/{search,scrape,extract,crawl,map}` across Exa, Tavily, Firecrawl, and ZenRows, plus a thin stdio MCP wrapper (`pnpm mcp`).
+- **Hardened security**: Pure WebCrypto HKDF-SHA256 → AES-256-GCM vault (`wc1.` + legacy `gcm1.` decrypt), constant-time bearer auth, strict HTTPS SSRF guard, streaming request size limits, and automatic secret redaction in logs/errors.
 
 ---
 
-## Cloudflare Worker (Edge + D1)
+## Quick Start (Cloudflare Workers + D1)
 
 ```sh
-# 1. Generate local dev secrets (never commit worker/.dev.vars)
+# 1. Install dependencies
+pnpm install --prod=false
+
+# 2. Configure local dev secrets (never commit worker/.dev.vars)
 cp worker/.dev.vars.example worker/.dev.vars
 
-# 2. Apply D1 migrations
+# 3. Apply D1 migrations
 pnpm cf:migrate:local      # local Miniflare D1
 pnpm cf:migrate:remote     # remote Cloudflare D1
 
-# 3. Upload secrets and deploy
+# 4. Run locally or deploy
+pnpm dev                   # wrangler dev on http://127.0.0.1:8787
 npx wrangler secret bulk worker/.dev.vars -c worker/wrangler.jsonc
-pnpm cf:deploy
+pnpm cf:deploy             # deploy Worker to Cloudflare
 
-# 4. Sync keys from local JSON or local router.db
+# 5. Import provider keys (encrypted at rest in D1)
 ROUTER_WORKER_URL=https://api-router.<subdomain>.workers.dev pnpm cf:sync-keys -- ./keys.local.json
-ROUTER_WORKER_URL=https://api-router.<subdomain>.workers.dev pnpm cf:sync-db
 ```
 
 ### Using with OpenAI SDKs / n8n
@@ -45,21 +55,14 @@ ROUTER_WORKER_URL=https://api-router.<subdomain>.workers.dev pnpm cf:sync-db
 
 ---
 
-## Local Server & Dashboard
+## Development Checks
 
 ```sh
-cp .env.example .env       # set MASTER_KEY (>= 32 chars)
-pnpm install --prod=false  # if NODE_ENV=production is exported
-pnpm db:migrate
-pnpm dev                   # API on http://127.0.0.1:4500
-pnpm dev:web               # React dashboard dev server on :5173
-```
-
-Production build (single process serving API + dashboard at `/dashboard`):
-
-```sh
-pnpm build
-pnpm start
+pnpm cf:types      # regenerate worker/worker-configuration.d.ts from wrangler.jsonc
+pnpm typecheck     # tsc check across src/, tests/, and worker/
+pnpm lint          # eslint
+pnpm format:check  # prettier check
+pnpm test          # vitest suite against Worker + D1SnapshotStore
 ```
 
 ---
@@ -68,7 +71,7 @@ pnpm start
 
 | Doc | Contents |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Domain model, SQLite & D1 storage, routing/quota/cooldown pipeline, provider adapter contract |
-| [docs/api.md](docs/api.md) | Full HTTP API reference (local server, Cloudflare Worker, admin endpoints, MCP) |
-| [STATE.md](STATE.md) | Current live deployment status, synced counts, and verification state |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Domain model, scoped D1 snapshot storage, adaptive routing/quota/failover pipeline, provider adapter contract |
+| [docs/api.md](docs/api.md) | Full HTTP API reference (`/v1/*`, web tools, `/api/admin/*`, stdio MCP) |
+| [STATE.md](STATE.md) | Live Cloudflare deployment status, synced counts, and verification state |
 | [AGENTS.md](AGENTS.md) | Project invariants, security rules, and coding-agent guidelines |

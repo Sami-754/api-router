@@ -1,16 +1,21 @@
 // Request-scoped snapshot Store backed by Cloudflare D1.
 //
-// Why snapshot + write-batching:
-//   `Router` (`src/core/router.ts`) uses synchronous `Store` reads/writes and
-//   synchronous secret lookup so core routing/scoring/quota logic stays 100%
-//   shared with Node/SQLite. For each Worker request we load the required rows
-//   in 1–2 D1 batch round-trips, pre-decrypt candidate keys via WebCrypto, run
-//   `Router` synchronously in memory, and flush accumulated mutations to D1 in
-//   a single chunked `db.batch(...)` inside `ctx.waitUntil(...)`.
+// Why scoped snapshot + lazy decrypt + atomic write-batching:
+//   - Execution requests load ONLY the target resource, candidate providers,
+//     their accounts/credentials/quotas/health, and (conditionally) usage_events
+//     only when candidate credentials actually have active rate/renewable quotas.
+//   - Credentials are decrypted lazily on demand via a request-scoped WebCrypto
+//     HKDF vault, so selecting 1 route out of 245 keys does 1 decrypt, not 245.
+//   - Queued mutations flush in chunked `db.batch(...)` calls inside
+//     `ctx.waitUntil(...)`, using atomic SQL updates for health/quota counters
+//     to avoid lost updates across concurrent Worker isolates.
 //
-// No module-level mutable state is ever stored across requests.
+// Zero module-level mutable state is ever stored across requests.
 
-import type { Store, CreateCredentialInput } from "../../src/core/store.js";
+import { isFreeModel } from "../../src/catalog/models.js";
+import { isRateWindow, rateWindowStartMs } from "../../src/core/quota.js";
+import type { CreateCredentialInput, Store } from "../../src/core/store.js";
+import { newId, nowIso } from "../../src/shared/redact.js";
 import type {
   Account,
   Capability,
@@ -25,8 +30,7 @@ import type {
   Route,
   UsageEvent,
 } from "../../src/shared/types.js";
-import { newId, nowIso } from "../../src/shared/redact.js";
-import { decryptSecretAsync } from "./crypto.js";
+import { createSecretVault, type SecretVault } from "./crypto.js";
 
 type SqlParam = string | number | null;
 
@@ -169,7 +173,7 @@ function mapUsageEvent(row: Record<string, unknown>): UsageEvent {
   };
 }
 
-function mapRequestLog(row: Record<string, unknown>): RequestLog {
+export function mapRequestLogRow(row: Record<string, unknown>): RequestLog {
   return {
     id: String(row.id),
     requestedResourceId: String(row.requested_resource_id),
@@ -201,6 +205,7 @@ export interface D1LoadExecutionOptions {
   resourceId: string;
   logicalModel?: string;
   providerPin?: string | null;
+  allowCrossProviderFallback?: boolean | null;
   usageSinceIso?: string;
   persistRequestLogs?: boolean;
 }
@@ -211,6 +216,14 @@ export interface D1LoadAllOptions {
   includeUsageSinceIso?: string;
   requestLogLimit?: number;
   persistRequestLogs?: boolean;
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
 }
 
 export class D1SnapshotStore implements Store {
@@ -224,26 +237,31 @@ export class D1SnapshotStore implements Store {
   private usageEvents: UsageEvent[] = [];
   private requestLogs: RequestLog[] = [];
   private decryptedSecrets = new Map<string, string>();
+  private vault?: SecretVault;
   private ops: QueuedOp[] = [];
   private persistRequestLogs: boolean;
 
-  constructor(opts: { persistRequestLogs?: boolean } = {}) {
+  constructor(opts: { persistRequestLogs?: boolean; masterKey?: string } = {}) {
     this.persistRequestLogs = opts.persistRequestLogs ?? true;
+    if (opts.masterKey) {
+      this.vault = createSecretVault(opts.masterKey);
+    }
   }
 
   private healthKey(credentialId: string, providerResourceId?: string | null) {
     return `${credentialId}\u0000${providerResourceId ?? ""}`;
   }
 
-  /** Sync secret lookup passed to `Router` / `syncProviderModels`. */
-  getDecryptedSecret = (secretEncrypted: string): string => {
-    const val = this.decryptedSecrets.get(secretEncrypted);
-    if (val === undefined) {
-      throw new Error(
-        "credential secret was not pre-decrypted for this request",
-      );
+  /** Lazy async secret decryptor passed to `Router` / `syncProviderModels`. */
+  decryptSecret = async (secretEncrypted: string): Promise<string> => {
+    const cached = this.decryptedSecrets.get(secretEncrypted);
+    if (cached !== undefined) return cached;
+    if (!this.vault) {
+      throw new Error("secret vault not initialized for this request");
     }
-    return val;
+    const plaintext = await this.vault.decrypt(secretEncrypted);
+    this.decryptedSecrets.set(secretEncrypted, plaintext);
+    return plaintext;
   };
 
   tryGetDecryptedSecret(secretEncrypted: string): string | undefined {
@@ -274,34 +292,46 @@ export class D1SnapshotStore implements Store {
     return toRun.length;
   }
 
-  /** Fast loader for `/v1/*` execution requests (1–2 D1 batch round-trips). */
+  /** Flush inside `ctx.waitUntil(...)` with structured error logging on failure. */
+  flushQuietly(db: D1Database, requestId?: string): Promise<void> {
+    return this.flush(db)
+      .then(() => undefined)
+      .catch((err) => {
+        console.error(
+          JSON.stringify({
+            event: "d1.flush_error",
+            requestId: requestId ?? null,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      });
+  }
+
+  /**
+   * Scoped execution loader for `/v1/*` and `/api/admin/simulate`.
+   * Only reads rows belonging to candidate providers, skips `usage_events`
+   * entirely when no candidate credential has live/renewable rate windows,
+   * and decrypts credentials lazily on demand instead of upfront.
+   */
   static async loadForExecution(
     db: D1Database,
-    masterKey: string,
+    masterKey: string | undefined,
     opts: D1LoadExecutionOptions,
   ): Promise<D1SnapshotStore> {
     const store = new D1SnapshotStore({
       persistRequestLogs: opts.persistRequestLogs ?? true,
+      masterKey,
     });
-    const sinceIso =
-      opts.usageSinceIso ??
-      new Date(Date.now() - 32 * 24 * 60 * 60 * 1000).toISOString();
 
-    const stmts: D1PreparedStatement[] = [
+    // Batch 1: target resource, its provider_resources, providers (small table),
+    // and optional upstream_id fallback lookup.
+    const stmts1: D1PreparedStatement[] = [
       db.prepare("SELECT * FROM resources WHERE id = ?").bind(opts.resourceId),
       db
         .prepare("SELECT * FROM provider_resources WHERE resource_id = ?")
         .bind(opts.resourceId),
       db.prepare("SELECT * FROM providers ORDER BY priority ASC, id ASC"),
-      db.prepare("SELECT * FROM accounts ORDER BY id"),
-      db.prepare("SELECT * FROM credentials ORDER BY id"),
-      db.prepare("SELECT * FROM quota_windows ORDER BY reset_at ASC"),
-      db.prepare("SELECT * FROM health_snapshots"),
-      db
-        .prepare("SELECT * FROM usage_events WHERE observed_at >= ?")
-        .bind(sinceIso),
     ];
-
     if (opts.logicalModel) {
       let lookupSql =
         "SELECT resource_id FROM provider_resources WHERE LOWER(upstream_id) = ?";
@@ -311,49 +341,26 @@ export class D1SnapshotStore implements Store {
         lookupParams.push(opts.providerPin.toLowerCase());
       }
       lookupSql += " ORDER BY enabled DESC LIMIT 1";
-      stmts.push(db.prepare(lookupSql).bind(...lookupParams));
+      stmts1.push(db.prepare(lookupSql).bind(...lookupParams));
     }
 
-    const results = await db.batch<Record<string, unknown>>(stmts);
-
-    for (const row of results[0]?.results ?? []) {
+    const res1 = await db.batch<Record<string, unknown>>(stmts1);
+    for (const row of res1[0]?.results ?? []) {
       const r = mapResource(row);
       store.resources.set(r.id, r);
     }
-    for (const row of results[1]?.results ?? []) {
+    for (const row of res1[1]?.results ?? []) {
       const pr = mapProviderResource(row);
       store.providerResources.set(pr.id, pr);
     }
-    for (const row of results[2]?.results ?? []) {
+    for (const row of res1[2]?.results ?? []) {
       const p = mapProvider(row);
       store.providers.set(p.id, p);
     }
-    for (const row of results[3]?.results ?? []) {
-      const a = mapAccount(row);
-      store.accounts.set(a.id, a);
-    }
-    for (const row of results[4]?.results ?? []) {
-      const c = mapCredential(row);
-      store.credentials.set(c.id, c);
-    }
-    for (const row of results[5]?.results ?? []) {
-      const q = mapQuotaWindow(row);
-      store.quotaWindows.set(q.id, q);
-    }
-    for (const row of results[6]?.results ?? []) {
-      const h = mapHealth(row);
-      store.health.set(
-        store.healthKey(h.credentialId, h.providerResourceId),
-        h,
-      );
-    }
-    for (const row of results[7]?.results ?? []) {
-      store.usageEvents.push(mapUsageEvent(row));
-    }
 
-    // If direct resource wasn't found, check fallback upstream_id lookup.
-    if (store.resources.size === 0 && results[8]?.results?.length) {
-      const fallbackId = String(results[8].results[0]!.resource_id);
+    // Fallback upstream_id resolution when canonical id wasn't found directly.
+    if (store.resources.size === 0 && res1[3]?.results?.length) {
+      const fallbackId = String(res1[3].results[0]!.resource_id);
       const [resRow, prRows] = await db.batch<Record<string, unknown>>([
         db.prepare("SELECT * FROM resources WHERE id = ?").bind(fallbackId),
         db
@@ -382,11 +389,8 @@ export class D1SnapshotStore implements Store {
       }
     }
     if (aliasSourceIds.size > 0) {
-      const ids = [...aliasSourceIds];
-      const CHUNK = 80;
       const aliasStmts: D1PreparedStatement[] = [];
-      for (let i = 0; i < ids.length; i += CHUNK) {
-        const slice = ids.slice(i, i + CHUNK);
+      for (const slice of chunkArray([...aliasSourceIds], 80)) {
         const placeholders = slice.map(() => "?").join(",");
         aliasStmts.push(
           db
@@ -405,38 +409,162 @@ export class D1SnapshotStore implements Store {
       }
     }
 
-    // Pre-decrypt only active credentials belonging to candidate providers.
-    const candidateProviders = new Set<string>();
+    // Determine exact candidate provider IDs for scoped loading.
+    const allResourceProviders = new Set<string>();
     for (const pr of store.providerResources.values()) {
-      if (pr.enabled) candidateProviders.add(pr.providerId);
+      allResourceProviders.add(pr.providerId);
     }
-    const toDecrypt: Credential[] = [];
-    for (const c of store.credentials.values()) {
-      if (c.status === "active" && candidateProviders.has(c.providerId)) {
-        toDecrypt.push(c);
+    const pin = opts.providerPin?.toLowerCase() ?? null;
+    const candidateProviders =
+      pin && !opts.allowCrossProviderFallback && allResourceProviders.has(pin)
+        ? [pin]
+        : [...allResourceProviders];
+
+    if (candidateProviders.length === 0) {
+      return store;
+    }
+
+    // Batch 2: fetch accounts, credentials, quota_windows, health_snapshots
+    // ONLY for candidateProviders (typically 1-2 providers instead of all 12).
+    const stmts2: D1PreparedStatement[] = [];
+    const sliceKinds: Array<"accounts" | "credentials" | "quotas" | "health"> =
+      [];
+    for (const slice of chunkArray(candidateProviders, 80)) {
+      const placeholders = slice.map(() => "?").join(",");
+      stmts2.push(
+        db
+          .prepare(
+            `SELECT * FROM accounts WHERE provider_id IN (${placeholders}) ORDER BY id`,
+          )
+          .bind(...slice),
+      );
+      sliceKinds.push("accounts");
+
+      stmts2.push(
+        db
+          .prepare(
+            `SELECT * FROM credentials WHERE provider_id IN (${placeholders}) ORDER BY id`,
+          )
+          .bind(...slice),
+      );
+      sliceKinds.push("credentials");
+
+      stmts2.push(
+        db
+          .prepare(
+            `SELECT q.* FROM quota_windows q INNER JOIN credentials c ON q.credential_id = c.id WHERE c.provider_id IN (${placeholders}) ORDER BY q.reset_at ASC`,
+          )
+          .bind(...slice),
+      );
+      sliceKinds.push("quotas");
+
+      stmts2.push(
+        db
+          .prepare(
+            `SELECT h.* FROM health_snapshots h INNER JOIN credentials c ON h.credential_id = c.id WHERE c.provider_id IN (${placeholders})`,
+          )
+          .bind(...slice),
+      );
+      sliceKinds.push("health");
+    }
+
+    const res2 = await db.batch<Record<string, unknown>>(stmts2);
+    for (let i = 0; i < res2.length; i++) {
+      const rows = res2[i]?.results ?? [];
+      const kind = sliceKinds[i];
+      if (kind === "accounts") {
+        for (const row of rows) {
+          const a = mapAccount(row);
+          store.accounts.set(a.id, a);
+        }
+      } else if (kind === "credentials") {
+        for (const row of rows) {
+          const c = mapCredential(row);
+          store.credentials.set(c.id, c);
+        }
+      } else if (kind === "quotas") {
+        for (const row of rows) {
+          const q = mapQuotaWindow(row);
+          store.quotaWindows.set(q.id, q);
+        }
+      } else if (kind === "health") {
+        for (const row of rows) {
+          const h = mapHealth(row);
+          store.health.set(
+            store.healthKey(h.credentialId, h.providerResourceId),
+            h,
+          );
+        }
       }
     }
-    await Promise.all(
-      toDecrypt.map(async (c) => {
-        try {
-          const pt = await decryptSecretAsync(c.secretEncrypted, masterKey);
-          store.decryptedSecrets.set(c.secretEncrypted, pt);
-        } catch {
-          /* unreadable secret — fails cleanly if ever selected */
+
+    // Batch 3 (conditional): load usage_events ONLY for credentials that
+    // actually have live rate windows or overdue renewable configured windows.
+    const nowMs = Date.now();
+    const usageCredIds = new Set<string>();
+    let earliestSinceMs: number | null = opts.usageSinceIso
+      ? Date.parse(opts.usageSinceIso)
+      : null;
+
+    for (const w of store.quotaWindows.values()) {
+      if (isRateWindow(w)) {
+        const startMs = rateWindowStartMs(w, nowMs);
+        if (startMs != null) {
+          usageCredIds.add(w.credentialId);
+          earliestSinceMs =
+            earliestSinceMs == null
+              ? startMs
+              : Math.min(earliestSinceMs, startMs);
         }
-      }),
-    );
+      } else if (
+        w.source === "configured" &&
+        w.windowKind.startsWith("calendar_") &&
+        w.resetAt
+      ) {
+        const resetMs = Date.parse(w.resetAt);
+        if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+          usageCredIds.add(w.credentialId);
+          const fallbackStart = nowMs - 32 * 86_400_000;
+          earliestSinceMs =
+            earliestSinceMs == null
+              ? fallbackStart
+              : Math.min(earliestSinceMs, fallbackStart);
+        }
+      }
+    }
+
+    if (usageCredIds.size > 0 && earliestSinceMs != null) {
+      const sinceIso = new Date(earliestSinceMs).toISOString();
+      const usageStmts: D1PreparedStatement[] = [];
+      for (const slice of chunkArray([...usageCredIds], 75)) {
+        const placeholders = slice.map(() => "?").join(",");
+        usageStmts.push(
+          db
+            .prepare(
+              `SELECT * FROM usage_events WHERE credential_id IN (${placeholders}) AND observed_at >= ?`,
+            )
+            .bind(...slice, sinceIso),
+        );
+      }
+      const usageRes = await db.batch<Record<string, unknown>>(usageStmts);
+      for (const r of usageRes) {
+        for (const row of r.results ?? []) {
+          store.usageEvents.push(mapUsageEvent(row));
+        }
+      }
+    }
 
     return store;
   }
 
-  /** Full loader for admin / catalog endpoints (`/api/admin/*`, `/v1/models`). */
+  /** Full loader for admin / catalog endpoints (`/api/admin/*`). */
   static async loadAll(
     db: D1Database,
     opts: D1LoadAllOptions = {},
   ): Promise<D1SnapshotStore> {
     const store = new D1SnapshotStore({
       persistRequestLogs: opts.persistRequestLogs ?? true,
+      masterKey: opts.masterKey,
     });
     const stmts: D1PreparedStatement[] = [
       db.prepare("SELECT * FROM providers ORDER BY priority ASC, id ASC"),
@@ -506,16 +634,16 @@ export class D1SnapshotStore implements Store {
     }
     if (opts.requestLogLimit && opts.requestLogLimit > 0) {
       for (const row of res[idx++]?.results ?? []) {
-        store.requestLogs.push(mapRequestLog(row));
+        store.requestLogs.push(mapRequestLogRow(row));
       }
     }
 
-    if (opts.decryptCredentials && opts.masterKey) {
-      const mk = opts.masterKey;
+    if (opts.decryptCredentials && store.vault) {
+      const vault = store.vault;
       await Promise.all(
         [...store.credentials.values()].map(async (c) => {
           try {
-            const pt = await decryptSecretAsync(c.secretEncrypted, mk);
+            const pt = await vault.decrypt(c.secretEncrypted);
             store.decryptedSecrets.set(c.secretEncrypted, pt);
           } catch {
             /* keep unreadable ciphertext safely skipped */
@@ -923,6 +1051,10 @@ export class D1SnapshotStore implements Store {
       if (capability && !capabilities.includes(capability)) continue;
       const provider = this.providers.get(pr.providerId);
       if (!provider) continue;
+      const meta = (validSource ? source.metadata : pr.metadata) ?? {};
+      const isFree = meta.free === true || isFreeModel(pr.upstreamId);
+      const costPer1M =
+        typeof meta.costPer1M === "number" ? meta.costPer1M : null;
       for (const account of accountsByProvider.get(pr.providerId) ?? []) {
         for (const cred of credsByAccount.get(account.id) ?? []) {
           out.push({
@@ -940,6 +1072,8 @@ export class D1SnapshotStore implements Store {
             providerResourceEnabled:
               pr.enabled && Boolean(validSource && source.enabled),
             providerPriority: provider.priority,
+            isFree,
+            costPer1M,
           });
         }
       }
@@ -1041,6 +1175,7 @@ export class D1SnapshotStore implements Store {
     let matched = false;
     for (const [id, w] of this.quotaWindows) {
       if (w.credentialId !== credentialId || w.metric !== metric) continue;
+      if (w.source === "response_headers") continue;
       if (
         providerResourceId &&
         w.providerResourceId != null &&
@@ -1060,13 +1195,12 @@ export class D1SnapshotStore implements Store {
         updatedAt: now,
       });
     }
-    // Skip no-op D1 writes when no quota window exists for this credential+metric.
     if (!matched) return;
     const scope = providerResourceId
       ? " AND (provider_resource_id IS NULL OR provider_resource_id = ?)"
       : "";
     this.enqueue(
-      `UPDATE quota_windows SET used_value = used_value + ?, remaining_value = CASE WHEN remaining_value IS NULL THEN NULL ELSE MAX(0, remaining_value - ?) END, observed_at = ?, updated_at = ? WHERE credential_id = ? AND metric = ?${scope}`,
+      `UPDATE quota_windows SET used_value = used_value + ?, remaining_value = CASE WHEN remaining_value IS NULL THEN NULL ELSE MAX(0, remaining_value - ?) END, observed_at = ?, updated_at = ? WHERE credential_id = ? AND metric = ? AND source != 'response_headers'${scope}`,
       [
         quantity,
         quantity,
@@ -1115,38 +1249,17 @@ export class D1SnapshotStore implements Store {
     return best;
   }
 
-  private enqueueHealthUpsert(next: HealthSnapshot): void {
-    if (next.providerResourceId == null) {
-      // SQLite NULL != NULL in composite PKs, so replace explicitly.
-      this.enqueue(
-        "DELETE FROM health_snapshots WHERE credential_id = ? AND provider_resource_id IS NULL",
-        [next.credentialId],
-      );
-      this.enqueue(
-        `INSERT INTO health_snapshots (credential_id, provider_resource_id, success_count, failure_count, consecutive_failures, last_success_at, last_failure_at, last_error_class, cooldown_until, latency_ema_ms, updated_at)
-         VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          next.credentialId,
-          next.successCount,
-          next.failureCount,
-          next.consecutiveFailures,
-          next.lastSuccessAt ?? null,
-          next.lastFailureAt ?? null,
-          next.lastErrorClass ?? null,
-          next.cooldownUntil ?? null,
-          next.latencyEmaMs ?? null,
-          next.updatedAt,
-        ],
-      );
-      return;
-    }
+  private enqueueNullHealthReplace(next: HealthSnapshot): void {
+    // SQLite NULL != NULL in composite PKs, so replace explicitly.
+    this.enqueue(
+      "DELETE FROM health_snapshots WHERE credential_id = ? AND provider_resource_id IS NULL",
+      [next.credentialId],
+    );
     this.enqueue(
       `INSERT INTO health_snapshots (credential_id, provider_resource_id, success_count, failure_count, consecutive_failures, last_success_at, last_failure_at, last_error_class, cooldown_until, latency_ema_ms, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(credential_id, provider_resource_id) DO UPDATE SET success_count=excluded.success_count, failure_count=excluded.failure_count, consecutive_failures=excluded.consecutive_failures, last_success_at=excluded.last_success_at, last_failure_at=excluded.last_failure_at, last_error_class=excluded.last_error_class, cooldown_until=excluded.cooldown_until, latency_ema_ms=excluded.latency_ema_ms, updated_at=excluded.updated_at`,
+       VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         next.credentialId,
-        next.providerResourceId,
         next.successCount,
         next.failureCount,
         next.consecutiveFailures,
@@ -1185,7 +1298,31 @@ export class D1SnapshotStore implements Store {
       updatedAt: now,
     };
     this.health.set(this.healthKey(credentialId, providerResourceId), next);
-    this.enqueueHealthUpsert(next);
+    if (providerResourceId == null) {
+      this.enqueueNullHealthReplace(next);
+      return;
+    }
+    // Atomic SQL update avoids losing concurrent isolate increments or wiping
+    // out a fresher 429 cooldown written by another isolate.
+    this.enqueue(
+      `INSERT INTO health_snapshots (credential_id, provider_resource_id, success_count, failure_count, consecutive_failures, last_success_at, last_failure_at, last_error_class, cooldown_until, latency_ema_ms, updated_at)
+       VALUES (?, ?, 1, 0, 0, ?, NULL, NULL, NULL, ?, ?)
+       ON CONFLICT(credential_id, provider_resource_id) DO UPDATE SET
+         success_count = health_snapshots.success_count + 1,
+         consecutive_failures = 0,
+         last_success_at = excluded.last_success_at,
+         cooldown_until = CASE
+           WHEN health_snapshots.last_failure_at IS NOT NULL AND health_snapshots.last_failure_at > excluded.last_success_at
+           THEN health_snapshots.cooldown_until
+           ELSE NULL
+         END,
+         latency_ema_ms = CASE
+           WHEN health_snapshots.latency_ema_ms IS NULL THEN excluded.latency_ema_ms
+           ELSE health_snapshots.latency_ema_ms * 0.8 + excluded.latency_ema_ms * 0.2
+         END,
+         updated_at = excluded.updated_at`,
+      [credentialId, providerResourceId, now, latencyMs, now],
+    );
   }
 
   recordFailure(
@@ -1197,6 +1334,8 @@ export class D1SnapshotStore implements Store {
     const now = nowIso();
     const nowMs = Date.now();
     const existing = this.getHealth(credentialId, providerResourceId);
+    const prevConsec = existing?.consecutiveFailures ?? 0;
+    const outageBackoff = 30_000 * Math.pow(2, Math.min(prevConsec, 4));
     const defaultCooldown =
       errorClass === "rate_limit"
         ? 60_000
@@ -1207,7 +1346,7 @@ export class D1SnapshotStore implements Store {
             : errorClass === "provider_unavailable" ||
                 errorClass === "timeout" ||
                 errorClass === "network"
-              ? 30_000
+              ? outageBackoff
               : 0;
     const requestedUntil = cooldownMs > 0 ? nowMs + cooldownMs : 0;
     const existingUntil = existing?.cooldownUntil
@@ -1218,7 +1357,12 @@ export class D1SnapshotStore implements Store {
         ? existingUntil
         : 0;
     const freshUntil = defaultCooldown > 0 ? nowMs + defaultCooldown : 0;
-    const untilMs = Math.max(requestedUntil, activeExisting, freshUntil);
+    // Honor an explicit Retry-After / caller cooldown when supplied; otherwise
+    // apply the default/backoff floor while never shortening an active cooldown.
+    const untilMs =
+      requestedUntil > 0
+        ? Math.max(requestedUntil, activeExisting)
+        : Math.max(activeExisting, freshUntil);
     const effectiveCooldown =
       untilMs > nowMs ? new Date(untilMs).toISOString() : null;
     const next: HealthSnapshot = {
@@ -1226,7 +1370,7 @@ export class D1SnapshotStore implements Store {
       providerResourceId,
       successCount: existing?.successCount ?? 0,
       failureCount: (existing?.failureCount ?? 0) + 1,
-      consecutiveFailures: (existing?.consecutiveFailures ?? 0) + 1,
+      consecutiveFailures: prevConsec + 1,
       lastSuccessAt: existing?.lastSuccessAt ?? null,
       lastFailureAt: now,
       lastErrorClass: errorClass,
@@ -1235,7 +1379,34 @@ export class D1SnapshotStore implements Store {
       updatedAt: now,
     };
     this.health.set(this.healthKey(credentialId, providerResourceId), next);
-    this.enqueueHealthUpsert(next);
+    if (providerResourceId == null) {
+      this.enqueueNullHealthReplace(next);
+      return;
+    }
+    this.enqueue(
+      `INSERT INTO health_snapshots (credential_id, provider_resource_id, success_count, failure_count, consecutive_failures, last_success_at, last_failure_at, last_error_class, cooldown_until, latency_ema_ms, updated_at)
+       VALUES (?, ?, 0, 1, 1, NULL, ?, ?, ?, NULL, ?)
+       ON CONFLICT(credential_id, provider_resource_id) DO UPDATE SET
+         failure_count = health_snapshots.failure_count + 1,
+         consecutive_failures = health_snapshots.consecutive_failures + 1,
+         last_failure_at = excluded.last_failure_at,
+         last_error_class = excluded.last_error_class,
+         cooldown_until = CASE
+           WHEN health_snapshots.cooldown_until IS NOT NULL
+             AND (excluded.cooldown_until IS NULL OR health_snapshots.cooldown_until > excluded.cooldown_until)
+           THEN health_snapshots.cooldown_until
+           ELSE excluded.cooldown_until
+         END,
+         updated_at = excluded.updated_at`,
+      [
+        credentialId,
+        providerResourceId,
+        now,
+        errorClass,
+        effectiveCooldown,
+        now,
+      ],
+    );
   }
 
   clearCooldown(

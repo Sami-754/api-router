@@ -38,6 +38,7 @@ async function runSearch(call: ToolCall): Promise<NormalizedResponse> {
   };
   if (q.includeDomains?.length) upstream.include_domains = q.includeDomains;
   if (q.excludeDomains?.length) upstream.exclude_domains = q.excludeDomains;
+  if (q.recencyDays != null) upstream.days = q.recencyDays;
   const { json } = await call.post<{ results?: TavilySearchHit[] }>(
     "/search",
     upstream,

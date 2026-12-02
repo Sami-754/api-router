@@ -1,17 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { openTestDb } from "./helpers.js";
-import { SqliteStore } from "../src/db/sqlite-store.js";
-import { encryptSecret } from "../src/shared/crypto.js";
 import {
   AUTO_FREE_RESOURCE_ID,
   isFreeModel,
+  isProprietaryModel,
   refreshAutoFreeAlias,
   syncProviderModels,
-} from "../src/server/free-models.js";
+} from "../src/catalog/models.js";
+import { D1SnapshotStore } from "../worker/src/d1-store.js";
+import { TEST_MASTER_KEY, testEncrypt } from "./helpers.js";
 
-process.env.MASTER_KEY ??= "test-master-key-0123456789abcdef0123456789";
-
-describe("isFreeModel", () => {
+describe("isFreeModel & isProprietaryModel", () => {
   it("matches free-suffixed chat models", () => {
     expect(isFreeModel("deepseek-r1:free")).toBe(true);
     expect(isFreeModel("mimo-v2.5-free")).toBe(true);
@@ -26,10 +24,16 @@ describe("isFreeModel", () => {
     expect(isFreeModel("whisper-large:free")).toBe(false);
     expect(isFreeModel("embed-model:free")).toBe(false);
   });
+  it("flags proprietary Claude/OpenAI models while keeping open-weight gpt-oss", () => {
+    expect(isProprietaryModel("anthropic/claude-sonnet-4")).toBe(true);
+    expect(isProprietaryModel("openai/gpt-4o")).toBe(true);
+    expect(isProprietaryModel("openai/gpt-oss-120b")).toBe(false);
+    expect(isProprietaryModel("llama-3.3-70b-versatile")).toBe(false);
+  });
 });
 
-function seedStore() {
-  const store = new SqliteStore(openTestDb());
+async function seedStore() {
+  const store = new D1SnapshotStore({ masterKey: TEST_MASTER_KEY });
   store.upsertProvider({
     id: "testprov",
     displayName: "Test",
@@ -47,10 +51,9 @@ function seedStore() {
     id: "cred-test-1",
     accountId: "testprov-main",
     label: "k1",
-    secretEncrypted: encryptSecret("secret-1"),
+    secretEncrypted: await testEncrypt("secret-1"),
     status: "active",
   });
-  // stale mapping for a model the provider no longer lists (must be pruned)
   for (const id of ["paid-model", "gone-model"]) {
     store.upsertResource({
       id: `llm:model:${id}`,
@@ -85,9 +88,10 @@ const modelsFetch = () =>
 
 describe("syncProviderModels", () => {
   it("maps all live chat models and prunes churned ones", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     const summary = await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: modelsFetch as unknown as typeof fetch,
     });
     const ups = store
@@ -95,8 +99,6 @@ describe("syncProviderModels", () => {
       .filter((m) => m.resourceId !== AUTO_FREE_RESOURCE_ID)
       .map((m) => m.upstreamId)
       .sort();
-    // free + paid mapped, image endpoint skipped, churned model pruned
-    // (the auto:free alias row itself is excluded here, asserted below)
     expect(ups).toEqual(["paid-model", "shiny-new:free"]);
     expect(summary.mapped).toBe(2);
     expect(summary.pruned).toBe(1);
@@ -105,11 +107,42 @@ describe("syncProviderModels", () => {
     expect(store.getResource("llm:model:shiny-new:free")).toBeDefined();
   });
 
+  it("supports skipProprietary and freeOnlyProviders filters", async () => {
+    const store = await seedStore();
+    const fetchWithMix = () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: "anthropic/claude-4" },
+              { id: "openai/gpt-4o" },
+              { id: "openai/gpt-oss-120b:free" },
+              { id: "paid-model" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    await syncProviderModels({
+      store,
+      decryptSecret: store.decryptSecret,
+      fetchImpl: fetchWithMix as unknown as typeof fetch,
+      skipProprietary: true,
+      freeOnlyProviders: ["testprov"],
+    });
+    const ups = store
+      .listProviderResources(undefined, "testprov")
+      .filter((m) => m.resourceId !== AUTO_FREE_RESOURCE_ID)
+      .map((m) => m.upstreamId);
+    expect(ups).toEqual(["openai/gpt-oss-120b:free"]);
+  });
+
   it("falls back to the curated list when live discovery fails", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     const failing = () => Promise.reject(new Error("down"));
     const summary = await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: failing as unknown as typeof fetch,
       catalog: { testprov: ["curated-one"] },
     });
@@ -123,17 +156,21 @@ describe("syncProviderModels", () => {
   });
 
   it("keeps disabled mappings disabled across sync", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     const mapping = store
       .listProviderResources()
       .find((m) => m.upstreamId === "paid-model")!;
     store.setProviderResourceEnabled(mapping.id, false);
-    await syncProviderModels({ store, fetchImpl: modelsFetch as typeof fetch });
+    await syncProviderModels({
+      store,
+      decryptSecret: store.decryptSecret,
+      fetchImpl: modelsFetch as typeof fetch,
+    });
     expect(store.getProviderResource(mapping.id)?.enabled).toBe(false);
   });
 
   it("does not prune tool or custom canonical mappings while syncing models", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     store.upsertResource({
       id: "web.search",
       kind: "capability",
@@ -160,15 +197,20 @@ describe("syncProviderModels", () => {
       capabilities: ["llm.chat"],
       enabled: true,
     });
-    await syncProviderModels({ store, fetchImpl: modelsFetch as typeof fetch });
+    await syncProviderModels({
+      store,
+      decryptSecret: store.decryptSecret,
+      fetchImpl: modelsFetch as typeof fetch,
+    });
     expect(store.getProviderResource(tool.id)).toBeDefined();
     expect(store.getProviderResource(custom.id)).toBeDefined();
   });
 
   it("does not treat a malformed successful discovery body as an empty catalog", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: async () =>
         new Response(JSON.stringify({ error: "not a catalog" })),
     });
@@ -176,10 +218,11 @@ describe("syncProviderModels", () => {
   });
 
   it("leaves everything untouched when discovery fails with no fallback", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     const failing = () => Promise.reject(new Error("down"));
     const summary = await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: failing as unknown as typeof fetch,
     });
     expect(summary.skipped).toEqual(["testprov"]);
@@ -194,9 +237,10 @@ describe("syncProviderModels", () => {
 
 describe("auto:free alias", () => {
   it("fans out across every enabled free mapping (paid excluded)", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: modelsFetch as unknown as typeof fetch,
     });
     const n = refreshAutoFreeAlias(store);
@@ -208,9 +252,10 @@ describe("auto:free alias", () => {
   });
 
   it("is idempotent and respects disabled mappings", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: modelsFetch as unknown as typeof fetch,
     });
     expect(refreshAutoFreeAlias(store)).toBe(1);
@@ -229,7 +274,7 @@ describe("auto:free alias", () => {
   });
 
   it("discovers models from providers using models: [{ name }] (Cohere/Ollama format)", async () => {
-    const store = seedStore();
+    const store = await seedStore();
     const cohereFetch = () =>
       Promise.resolve(
         new Response(
@@ -241,6 +286,7 @@ describe("auto:free alias", () => {
       );
     const summary = await syncProviderModels({
       store,
+      decryptSecret: store.decryptSecret,
       fetchImpl: cohereFetch as unknown as typeof fetch,
     });
     expect(summary.mapped).toBeGreaterThanOrEqual(2);

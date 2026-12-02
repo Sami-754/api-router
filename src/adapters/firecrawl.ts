@@ -29,10 +29,11 @@ interface FcScrapeData {
 async function scrapeOne(
   call: ToolCall,
   url: string,
+  onlyMainContent = true,
 ): Promise<{ url: string; title?: string; markdown: string }> {
   const { json } = await call.post<{ success?: boolean; data?: FcScrapeData }>(
     "/v2/scrape",
-    { url, formats: ["markdown"], onlyMainContent: true },
+    { url, formats: ["markdown"], onlyMainContent },
   );
   const data = json.data ?? {};
   return {
@@ -40,6 +41,14 @@ async function scrapeOne(
     title: data.metadata?.title ? String(data.metadata.title) : undefined,
     markdown: String(data.markdown ?? data.content ?? ""),
   };
+}
+
+function firecrawlTbs(recencyDays?: number): string | undefined {
+  if (recencyDays == null) return undefined;
+  if (recencyDays <= 1) return "qdr:d";
+  if (recencyDays <= 7) return "qdr:w";
+  if (recencyDays <= 31) return "qdr:m";
+  return "qdr:y";
 }
 
 const probe = { path: "/v2/search", body: () => ({ query: "test", limit: 1 }) };
@@ -60,6 +69,7 @@ const firecrawlAdapter = (defaultBaseUrl = DEFAULT_BASE) =>
           if (call.normalized.kind !== "web.search")
             throw new Error("firecrawl search: wrong request kind");
           const q = call.normalized.body;
+          const tbs = firecrawlTbs(q.recencyDays);
           const { json } = await call.post<{
             success?: boolean;
             data?: FcSearchHit[];
@@ -67,6 +77,7 @@ const firecrawlAdapter = (defaultBaseUrl = DEFAULT_BASE) =>
             query: q.query,
             limit: Math.min(q.maxResults, 10),
             sources: ["web"],
+            ...(tbs ? { tbs } : {}),
             scrapeOptions: { formats: ["markdown"] },
           });
           return {
@@ -92,7 +103,11 @@ const firecrawlAdapter = (defaultBaseUrl = DEFAULT_BASE) =>
         run: async (call) => {
           if (call.normalized.kind !== "web.scrape")
             throw new Error("firecrawl scrape: wrong request kind");
-          const page = await scrapeOne(call, call.normalized.body.url);
+          const page = await scrapeOne(
+            call,
+            call.normalized.body.url,
+            call.normalized.body.onlyMainContent ?? true,
+          );
           return {
             kind: "web.scrape",
             body: {
@@ -124,6 +139,16 @@ const firecrawlAdapter = (defaultBaseUrl = DEFAULT_BASE) =>
                   content: p.markdown.slice(0, 200_000),
                 };
               } catch (e) {
+                const pe = (
+                  e as { providerError?: { errorClass?: string } } | null
+                )?.providerError;
+                if (
+                  pe?.errorClass === "auth" ||
+                  pe?.errorClass === "quota_exhausted" ||
+                  pe?.errorClass === "rate_limit"
+                ) {
+                  throw e;
+                }
                 return {
                   url,
                   content: "",

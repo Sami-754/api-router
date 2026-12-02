@@ -1,18 +1,5 @@
 import { z } from "zod";
 
-const capabilitySchema = z.enum([
-  "llm.chat",
-  "llm.responses",
-  "llm.tools",
-  "llm.vision",
-  "llm.embeddings",
-  "web.search",
-  "web.extract",
-  "web.scrape",
-  "web.crawl",
-  "web.map",
-]);
-
 export const policySchema = z.enum([
   "auto",
   "burn",
@@ -23,77 +10,21 @@ export const policySchema = z.enum([
   "priority",
 ]);
 
-export const providerSchema = z.object({
-  id: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(/^[a-z0-9][a-z0-9-_]*$/i),
-  displayName: z.string().min(1).max(128),
-  baseUrl: z.string().url().optional().nullable(),
-  enabled: z.boolean().default(true),
-  priority: z.number().int().default(100),
-  metadata: z.record(z.unknown()).optional(),
-});
-
-export const providerPatchSchema = providerSchema
-  .omit({ id: true, metadata: true })
-  .partial()
+export const providerPatchSchema = z
+  .object({
+    displayName: z.string().min(1).max(128).optional(),
+    baseUrl: z.string().url().optional().nullable(),
+    enabled: z.boolean().optional(),
+    priority: z.number().int().optional(),
+  })
   .strict();
+
 export const credentialPatchSchema = z
   .object({
     status: z.enum(["active", "disabled", "invalid"]).optional(),
     label: z.string().trim().max(128).optional().nullable(),
   })
   .strict();
-
-export const accountSchema = z.object({
-  id: z.string().min(1).max(128),
-  providerId: z.string().min(1),
-  displayName: z.string().max(128).optional().nullable(),
-  enabled: z.boolean().default(true),
-  metadata: z.record(z.unknown()).optional(),
-});
-
-export const credentialCreateSchema = z.object({
-  id: z.string().min(1).max(128).optional(),
-  accountId: z.string().min(1),
-  label: z.string().max(128).optional().nullable(),
-  /** Raw secret; server encrypts before storage. Never persisted in plain text. */
-  secret: z.string().min(1).max(4096),
-  status: z.enum(["active", "disabled", "invalid"]).default("active"),
-});
-
-export const keyProvisionSchema = z.object({
-  providerId: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(/^[a-z0-9][a-z0-9-_]*$/i),
-  secret: z.string().min(1).max(4096),
-  label: z.string().trim().max(128).optional().nullable(),
-  accountId: z.string().min(1).max(128).optional(),
-});
-
-export const resourceSchema = z.object({
-  id: z.string().min(1).max(256),
-  kind: z.enum(["llm_model", "capability"]),
-  displayName: z.string().min(1).max(256),
-  capabilities: z.array(capabilitySchema).default([]),
-  contextTokens: z.number().int().positive().optional().nullable(),
-  metadata: z.record(z.unknown()).optional(),
-});
-
-export const providerResourceSchema = z.object({
-  id: z.string().min(1).max(256).optional(),
-  resourceId: z.string().min(1),
-  providerId: z.string().min(1),
-  upstreamId: z.string().min(1).max(512),
-  capabilities: z.array(capabilitySchema).default([]),
-  contextTokens: z.number().int().positive().optional().nullable(),
-  enabled: z.boolean().default(true),
-  metadata: z.record(z.unknown()).optional(),
-});
 
 export const quotaWindowSchema = z.object({
   id: z.string().min(1).max(128).optional(),

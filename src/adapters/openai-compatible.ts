@@ -3,6 +3,7 @@ import {
   networkError,
   timeoutError,
 } from "../provider-sdk/error-classify.js";
+import { parseRateLimitHeaders } from "../provider-sdk/rate-headers.js";
 import type {
   AdapterContext,
   CredentialValidationResult,
@@ -10,6 +11,7 @@ import type {
   NormalizedResponse,
   ProviderAdapter,
   ProviderError,
+  QuotaSnapshot,
   ResolvedRoute,
   StreamChunk,
 } from "../provider-sdk/types.js";
@@ -119,33 +121,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     }
     const base = this.baseUrlFor(route, context);
     const url = `${base}/chat/completions`;
-    const body = request.body;
-    const upstreamBody: Record<string, unknown> = {
-      model: route.upstreamId,
-      messages: body.messages,
-    };
-    if (body.temperature !== undefined)
-      upstreamBody.temperature = body.temperature;
-    if (body.topP !== undefined) upstreamBody.top_p = body.topP;
-    if (body.maxTokens !== undefined) upstreamBody.max_tokens = body.maxTokens;
-    if (body.stop !== undefined) upstreamBody.stop = body.stop;
-    if (body.tools !== undefined) upstreamBody.tools = body.tools;
-    if (body.toolChoice !== undefined)
-      upstreamBody.tool_choice = body.toolChoice;
-    if (body.parallelToolCalls !== undefined)
-      upstreamBody.parallel_tool_calls = body.parallelToolCalls;
-    if (body.responseFormat !== undefined)
-      upstreamBody.response_format = body.responseFormat;
-    if (body.frequencyPenalty !== undefined)
-      upstreamBody.frequency_penalty = body.frequencyPenalty;
-    if (body.presencePenalty !== undefined)
-      upstreamBody.presence_penalty = body.presencePenalty;
-    if (body.seed !== undefined) upstreamBody.seed = body.seed;
-    if (body.reasoningEffort !== undefined)
-      upstreamBody.reasoning_effort = body.reasoningEffort;
-    if (body.user !== undefined) upstreamBody.user = body.user;
-    // Never request streaming on the non-streaming path.
-    upstreamBody.stream = false;
+    const upstreamBody = buildUpstreamBody(request.body, route.upstreamId, {
+      stream: false,
+    });
 
     let res: Response;
     try {
@@ -178,6 +156,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       );
     }
 
+    const rateHeaders = parseRateLimitHeaders(res.headers);
     const text = await res.text();
     if (!res.ok) {
       const classified = classifyHttpStatus(
@@ -185,6 +164,12 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         text,
         extractProviderCode(text),
       );
+      if (rateHeaders.retryAfterMs !== undefined) {
+        classified.retryAfterMs = rateHeaders.retryAfterMs;
+      }
+      if (rateHeaders.quotaSnapshots.length > 0) {
+        classified.quotaSnapshots = rateHeaders.quotaSnapshots;
+      }
       throw Object.assign(new Error(classified.message), {
         providerError: classified,
       });
@@ -201,9 +186,13 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         },
       });
     }
+    const normalized = normalizeChatResponse(json, route.upstreamId);
+    if (rateHeaders.quotaSnapshots.length > 0) {
+      normalized.quotaSnapshots = rateHeaders.quotaSnapshots;
+    }
     return {
       kind: "llm.chat",
-      body: normalizeChatResponse(json, route.upstreamId),
+      body: normalized,
     };
   }
 
@@ -221,76 +210,91 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       );
     }
     const base = this.baseUrlFor(route, context);
-    const body = request.body;
-    const upstreamBody: Record<string, unknown> = {
-      model: route.upstreamId,
-      messages: body.messages,
-      stream: true,
-      stream_options: { include_usage: true },
-    };
-    if (body.temperature !== undefined)
-      upstreamBody.temperature = body.temperature;
-    if (body.topP !== undefined) upstreamBody.top_p = body.topP;
-    if (body.maxTokens !== undefined) upstreamBody.max_tokens = body.maxTokens;
-    if (body.stop !== undefined) upstreamBody.stop = body.stop;
-    if (body.tools !== undefined) upstreamBody.tools = body.tools;
-    if (body.toolChoice !== undefined)
-      upstreamBody.tool_choice = body.toolChoice;
-    if (body.parallelToolCalls !== undefined)
-      upstreamBody.parallel_tool_calls = body.parallelToolCalls;
-    if (body.responseFormat !== undefined)
-      upstreamBody.response_format = body.responseFormat;
-    if (body.frequencyPenalty !== undefined)
-      upstreamBody.frequency_penalty = body.frequencyPenalty;
-    if (body.presencePenalty !== undefined)
-      upstreamBody.presence_penalty = body.presencePenalty;
-    if (body.seed !== undefined) upstreamBody.seed = body.seed;
-    if (body.reasoningEffort !== undefined)
-      upstreamBody.reasoning_effort = body.reasoningEffort;
-    if (body.user !== undefined) upstreamBody.user = body.user;
-
-    let res: Response;
-    try {
-      res = await fetchWithTimeout(
-        `${base}/chat/completions`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "text/event-stream",
-            Authorization: `Bearer ${route.credentialSecret}`,
-            ...this.extraHeaders,
+    const sendStream = async (includeStreamOptions: boolean) => {
+      const upstreamBody = buildUpstreamBody(request.body, route.upstreamId, {
+        stream: true,
+        includeStreamOptions,
+      });
+      try {
+        return await fetchWithTimeout(
+          `${base}/chat/completions`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+              Authorization: `Bearer ${route.credentialSecret}`,
+              ...this.extraHeaders,
+            },
+            body: JSON.stringify(upstreamBody),
           },
-          body: JSON.stringify(upstreamBody),
-        },
-        context,
-      );
-    } catch (e) {
-      if (isAbort(e))
-        throw Object.assign(new Error(`upstream timeout`), {
-          providerError: timeoutError("timeout"),
+          context,
+        );
+      } catch (e) {
+        if (isAbort(e))
+          throw Object.assign(new Error(`upstream timeout`), {
+            providerError: timeoutError("timeout"),
+          });
+        throw Object.assign(
+          new Error(
+            `upstream network error: ${e instanceof Error ? e.message : String(e)}`,
+          ),
+          {
+            providerError: networkError(String(e)),
+          },
+        );
+      }
+    };
+
+    let res = await sendStream(true);
+    if (!res.ok || !res.body) {
+      const text = await res.text();
+      // Some OpenAI-compatible gateways reject `stream_options`; retry once without it.
+      if (res.status === 400 && /stream_options/i.test(text)) {
+        res = await sendStream(false);
+      } else {
+        const rateHeaders = parseRateLimitHeaders(res.headers);
+        const classified = classifyHttpStatus(
+          res.status,
+          text,
+          extractProviderCode(text),
+        );
+        if (rateHeaders.retryAfterMs !== undefined) {
+          classified.retryAfterMs = rateHeaders.retryAfterMs;
+        }
+        if (rateHeaders.quotaSnapshots.length > 0) {
+          classified.quotaSnapshots = rateHeaders.quotaSnapshots;
+        }
+        throw Object.assign(new Error(classified.message), {
+          providerError: classified,
         });
-      throw Object.assign(
-        new Error(
-          `upstream network error: ${e instanceof Error ? e.message : String(e)}`,
-        ),
-        {
-          providerError: networkError(String(e)),
-        },
-      );
+      }
     }
     if (!res.ok || !res.body) {
+      const rateHeaders = parseRateLimitHeaders(res.headers);
       const text = await res.text();
       const classified = classifyHttpStatus(
         res.status,
         text,
         extractProviderCode(text),
       );
+      if (rateHeaders.retryAfterMs !== undefined) {
+        classified.retryAfterMs = rateHeaders.retryAfterMs;
+      }
+      if (rateHeaders.quotaSnapshots.length > 0) {
+        classified.quotaSnapshots = rateHeaders.quotaSnapshots;
+      }
       throw Object.assign(new Error(classified.message), {
         providerError: classified,
       });
     }
-    yield* parseSseChat(res.body);
+    const rateHeaders = parseRateLimitHeaders(res.headers);
+    yield* parseSseChat(
+      res.body,
+      rateHeaders.quotaSnapshots.length > 0
+        ? rateHeaders.quotaSnapshots
+        : undefined,
+    );
   }
 
   classifyError(error: unknown): ProviderError {
@@ -318,6 +322,62 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       retryable: false,
     };
   }
+}
+
+function buildUpstreamBody(
+  body: Extract<NormalizedRequest, { kind: "llm.chat" }>["body"],
+  upstreamId: string,
+  opts: { stream: boolean; includeStreamOptions?: boolean },
+): Record<string, unknown> {
+  const upstreamBody: Record<string, unknown> = {
+    model: upstreamId,
+    messages: body.messages,
+    stream: opts.stream,
+  };
+  if (opts.stream && opts.includeStreamOptions) {
+    upstreamBody.stream_options = { include_usage: true };
+  }
+  if (body.temperature !== undefined)
+    upstreamBody.temperature = body.temperature;
+  if (body.topP !== undefined) upstreamBody.top_p = body.topP;
+  if (body.maxTokens !== undefined) upstreamBody.max_tokens = body.maxTokens;
+  if (body.stop !== undefined) upstreamBody.stop = body.stop;
+  if (body.tools !== undefined) upstreamBody.tools = body.tools;
+  if (body.toolChoice !== undefined) upstreamBody.tool_choice = body.toolChoice;
+  if (body.parallelToolCalls !== undefined)
+    upstreamBody.parallel_tool_calls = body.parallelToolCalls;
+  if (body.responseFormat !== undefined)
+    upstreamBody.response_format = body.responseFormat;
+  if (body.frequencyPenalty !== undefined)
+    upstreamBody.frequency_penalty = body.frequencyPenalty;
+  if (body.presencePenalty !== undefined)
+    upstreamBody.presence_penalty = body.presencePenalty;
+  if (body.seed !== undefined) upstreamBody.seed = body.seed;
+  if (body.reasoningEffort !== undefined)
+    upstreamBody.reasoning_effort = body.reasoningEffort;
+  if (body.user !== undefined) upstreamBody.user = body.user;
+  return upstreamBody;
+}
+
+function extractMessageText(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) {
+    const texts: string[] = [];
+    for (const part of raw) {
+      if (typeof part === "string") {
+        texts.push(part);
+      } else if (
+        part &&
+        typeof part === "object" &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        texts.push((part as { text: string }).text);
+      }
+    }
+    return texts.length > 0 ? texts.join("") : JSON.stringify(raw);
+  }
+  return String(raw);
 }
 
 function normalizeChatResponse(
@@ -348,13 +408,19 @@ function normalizeChatResponse(
     (json.choices as Array<Record<string, unknown>> | undefined) ?? [];
   const choices = choicesRaw.map((c, i) => {
     const msg = (c.message as Record<string, unknown> | undefined) ?? {};
-    const content =
-      typeof msg.content === "string" ? msg.content : (msg.content ?? null);
+    const reasoningRaw = msg.reasoning_content ?? msg.reasoning;
+    const reasoningContent =
+      typeof reasoningRaw === "string" && reasoningRaw.length > 0
+        ? reasoningRaw
+        : undefined;
     return {
       index: typeof c.index === "number" ? c.index : i,
       message: {
         role: typeof msg.role === "string" ? msg.role : "assistant",
-        content: content === null ? null : String(content),
+        content: extractMessageText(msg.content),
+        ...(reasoningContent !== undefined
+          ? { reasoning_content: reasoningContent }
+          : {}),
         ...(Array.isArray(msg.tool_calls)
           ? { tool_calls: msg.tool_calls }
           : {}),
@@ -378,6 +444,7 @@ function normalizeChatResponse(
     model: typeof json.model === "string" ? json.model : fallbackModel,
     choices,
     usage,
+    quotaSnapshots: undefined as QuotaSnapshot[] | undefined,
     raw: undefined,
   };
 }
@@ -423,6 +490,11 @@ function parseSseLine(
   )?.[0];
   const delta = choice?.delta as Record<string, unknown> | undefined;
   const content = typeof delta?.content === "string" ? delta.content : "";
+  const reasoningRaw = delta?.reasoning_content ?? delta?.reasoning;
+  const reasoningDelta =
+    typeof reasoningRaw === "string" && reasoningRaw.length > 0
+      ? reasoningRaw
+      : undefined;
   const toolCalls = Array.isArray(delta?.tool_calls)
     ? (delta.tool_calls as unknown[])
     : undefined;
@@ -439,21 +511,37 @@ function parseSseLine(
             (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0),
         }
       : undefined;
-  if (content || toolCalls?.length || finish || usage)
+  if (content || reasoningDelta || toolCalls?.length || finish || usage)
     return {
-      chunk: { delta: content, toolCalls, finishReason: finish, usage },
+      chunk: {
+        delta: content,
+        reasoningDelta,
+        toolCalls,
+        finishReason: finish,
+        usage,
+      },
     };
   return null;
 }
 
-/** Parse an OpenAI-style SSE chat stream into content deltas. */
+/** Parse an OpenAI-style SSE chat stream into content/reasoning/tool deltas. */
 async function* parseSseChat(
   body: ReadableStream<Uint8Array>,
+  initialQuotas?: QuotaSnapshot[],
 ): AsyncIterable<StreamChunk> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
   let finished = false;
+  let emittedFirst = false;
+  const attachFirst = (chunk: StreamChunk): StreamChunk => {
+    if (!emittedFirst && initialQuotas?.length) {
+      emittedFirst = true;
+      return { ...chunk, quotaSnapshots: initialQuotas };
+    }
+    emittedFirst = true;
+    return chunk;
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -469,7 +557,7 @@ async function* parseSseChat(
             }
             if (parsed?.chunk) {
               if (parsed.chunk.finishReason) finished = true;
-              yield parsed.chunk;
+              yield attachFirst(parsed.chunk);
             }
           }
         }
@@ -486,7 +574,7 @@ async function* parseSseChat(
         }
         if (parsed?.chunk) {
           if (parsed.chunk.finishReason) finished = true;
-          yield parsed.chunk;
+          yield attachFirst(parsed.chunk);
         }
       }
     }

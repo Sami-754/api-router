@@ -71,27 +71,23 @@ describe("per-key rate windows", () => {
     expect(res.statusCode).toBe(200);
   });
 
-  it("usage stats endpoint sums live metrics", async () => {
-    const { app } = await createTestSetup();
-    await app.inject({
+  it("records per-metric usage events in D1", async () => {
+    const { app, store } = await createTestSetup();
+    const res = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
       payload: chatBody("groq::nemotron-3-super-120b"),
     });
-    const stats = await app.inject({
-      method: "GET",
-      url: "/api/usage?credential=cred-groq-1",
-    });
-    expect(stats.statusCode).toBe(200);
-    const d = stats.json().data;
-    expect(d.requests).toBe(1);
-    expect(d.total_tokens).toBe(12);
-    expect(d.input_tokens).toBe(5);
-    expect(d.output_tokens).toBe(7);
+    expect(res.statusCode).toBe(200);
+    const since = new Date(Date.now() - 60_000).toISOString();
+    expect(store.sumUsage("cred-groq-1", "requests", since)).toBe(1);
+    expect(store.sumUsage("cred-groq-1", "total_tokens", since)).toBe(12);
+    expect(store.sumUsage("cred-groq-1", "input_tokens", since)).toBe(5);
+    expect(store.sumUsage("cred-groq-1", "output_tokens", since)).toBe(7);
   });
 
   it("router.candidates explains rate filtering", async () => {
-    const { app, store, router } = await createTestSetup();
+    const { store, router } = await createTestSetup();
     store.upsertQuotaWindow({
       credentialId: "cred-groq-1",
       metric: "requests",
@@ -113,6 +109,5 @@ describe("per-key rate windows", () => {
     });
     expect(eligible.length).toBe(0);
     expect(filtered[0].reason).toMatch(/rate limit/);
-    void app;
   });
 });

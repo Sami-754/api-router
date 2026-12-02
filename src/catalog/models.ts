@@ -1,22 +1,22 @@
-// Free-model sync: at every boot, pull each provider's live /models list and
-// map ALL chat models it advertises (free or not — the dashboard badges the
-// free ones and offers a free-only filter). Stale mappings for models the
-// provider no longer lists are pruned, so churned catalogs can't go stale.
-// Discovery failure may add curated mappings but never removes existing ones.
-// Non-chat endpoints (embeddings, images, audio, …) are never mapped.
-import { decryptSecret } from "../shared/crypto.js";
+// Model catalog helpers: free-model tagging, auto:free virtual alias, and live
+// provider /models sync with optional proprietary/free-only filtering.
+
 import type { Store } from "../core/store.js";
 
-/** "free" in the model name (case-insensitive): `:free`, `-free`, … */
+/** "free" in the model name (case-insensitive): `:free`, `-free`, `/free`… */
 const FREE_MODEL_RE = /free/i;
 
 /** Non-chat model endpoints — never mapped, free or not. */
 export const SKIP_MODEL_RE =
   /embed|whisper|tts|stt|image|vision|moderat|transcri|audio|ocr|rerank|clip/i;
 
+/** Proprietary Claude/OpenAI model IDs (keeps open-weight `gpt-oss`). */
+const PROPRIETARY_MODEL_RE =
+  /(^|\/)(claude|anthropic|gpt-(?!oss)|o1|o3|o4|chatgpt)/i;
+
 /**
  * Curated model lists for providers whose live /models is unreachable from
- * here (edge-blocked egress). Used as fallback when live discovery fails.
+ * edge egress or omitted. Used as fallback when live discovery fails.
  */
 export const CURATED_MODELS: Record<string, string[]> = {
   groq: [
@@ -35,7 +35,6 @@ export const CURATED_MODELS: Record<string, string[]> = {
     "minimax/minimax-m2.5",
     "mistralai/mistral-large-2512",
     "mistralai/codestral-2508",
-    "openai/gpt-5.3-codex-spark",
     "z-ai/glm-5.3-flash",
     "deepseek/deepseek-v4-flash",
   ],
@@ -43,6 +42,10 @@ export const CURATED_MODELS: Record<string, string[]> = {
 
 export function isFreeModel(upstreamId: string): boolean {
   return FREE_MODEL_RE.test(upstreamId) && !SKIP_MODEL_RE.test(upstreamId);
+}
+
+export function isProprietaryModel(upstreamId: string): boolean {
+  return PROPRIETARY_MODEL_RE.test(upstreamId);
 }
 
 /**
@@ -148,23 +151,36 @@ export interface ModelSyncSummary {
 
 export async function syncProviderModels(opts: {
   store: Store;
+  decryptSecret: (encrypted: string) => string | Promise<string>;
   fetchImpl?: typeof fetch;
   perProviderKeys?: number;
   catalog?: Record<string, string[]>;
-  decryptSecret?: (encrypted: string) => string;
+  /** Optional allowlist of provider IDs to sync. */
+  providers?: string[];
+  /** Exclude proprietary Claude/OpenAI models (keeps open-weight `gpt-oss`). */
+  skipProprietary?: boolean;
+  /** Only map models matching `isFreeModel` for these providers (e.g. `["openrouter"]`). */
+  freeOnlyProviders?: string[];
 }): Promise<ModelSyncSummary> {
   const { store, perProviderKeys = 3, catalog = CURATED_MODELS } = opts;
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const decryptFn = opts.decryptSecret ?? decryptSecret;
+  const decryptFn = opts.decryptSecret;
+  const providerAllow = opts.providers?.length
+    ? new Set(opts.providers.map((p) => p.toLowerCase()))
+    : null;
+  const freeOnly = new Set(
+    (opts.freeOnlyProviders ?? []).map((p) => p.toLowerCase()),
+  );
   const summary: ModelSyncSummary = { mapped: 0, pruned: 0, skipped: [] };
 
   for (const p of store.listProviders()) {
     if (!p.enabled || !p.baseUrl) continue;
+    if (providerAllow && !providerAllow.has(p.id)) continue;
     const secrets: string[] = [];
     for (const c of store.listCredentials()) {
       if (c.providerId !== p.id || c.status !== "active") continue;
       try {
-        secrets.push(decryptFn(c.secretEncrypted));
+        secrets.push(await decryptFn(c.secretEncrypted));
       } catch {
         /* unreadable secret — try the next key */
       }
@@ -197,7 +213,12 @@ export async function syncProviderModels(opts: {
       continue;
     }
 
-    const chat = [...new Set(listed)].filter((id) => !SKIP_MODEL_RE.test(id));
+    const chat = [...new Set(listed)].filter((id) => {
+      if (SKIP_MODEL_RE.test(id)) return false;
+      if (opts.skipProprietary && isProprietaryModel(id)) return false;
+      if (freeOnly.has(p.id) && !isFreeModel(id)) return false;
+      return true;
+    });
     const previous = store.listProviderResources(undefined, p.id);
     const keep = new Set<string>();
     for (const upstreamId of chat) {
