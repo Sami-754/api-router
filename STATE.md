@@ -4,7 +4,7 @@
 
 ### Cloudflare Worker + D1 (Live & Cloudflare-Only Repo)
 
-- **Endpoint:** `https://api-router.adnanahmedsami7.workers.dev` (Version `ce0feb0d-a29c-4f2a-ae07-7bb1a429aed1`, 74.67 KiB gzip, 12 ms startup, Smart Placement enabled, cron `17 3 * * *` prunes `usage_events` >32d, `request_logs` >30d, and expired `response_headers` quota snapshots)
+- **Endpoint:** `https://api-router.adnanahmedsami7.workers.dev` (Version `c402054f-e9d5-4dfa-a088-d79fee33d06c`, 78.16 KiB gzip, 15 ms startup, Smart Placement enabled, cron `17 3 * * *` prunes `usage_events` >32d, `request_logs` >30d, expired `response_headers` quota snapshots, and refreshes live provider model catalogs)
 - **Remote D1:** `api-router` (`cf9e030b-784e-452e-831a-811bcfaadf0a`, APAC, migration `worker/migrations/0001_init.sql` applied)
 - **Secrets:** `MASTER_KEY` and `ROUTER_API_KEY` declared via `secrets.required` in `worker/wrangler.jsonc` and uploaded via `wrangler secret bulk` (local copy in gitignored `worker/.dev.vars`)
 - **Repository cleanup (2026-12-02):** Removed legacy PC-era Fastify server (`src/server/`), local SQLite store (`src/db/`), React/Vite local dashboard (`web/`), systemd unit (`deploy/`), `worker/scripts/sync-from-db.ts`, `tsconfig.build.json`, `.env.example`, and 19 unused PC packages. Relocated shared catalog modules to `src/catalog/` and stdio MCP forwarder to `src/mcp.ts` (`pnpm mcp`). Unified credential encryption on pure WebCrypto (`src/shared/crypto.ts`, zero `node:crypto`).
@@ -21,9 +21,10 @@
     - `POST /api/admin/sync-models` defaults to `skipProprietary: true` and `freeOnlyProviders: ["openrouter"]`, accepts custom `blockPatterns`, skips no-op D1 writes, and daily cron (`17 3 * * *`) also refreshes live provider catalogs automatically.
     - `GET /v1/models` now returns provider-prefixed IDs (`formatProviderModelId`: e.g. `groq/openai/gpt-oss-20b`, `mistral/mistral-small-latest`, `openrouter/free`, plus `auto:free`). `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models/:id`, and `/api/admin/simulate` resolve and pin `provider/<model-id>` natively alongside `provider::model` and canonical auto-routing.
 - **Synced catalog:**
-  - **12 active providers, 244 accounts, 245 encrypted credentials** in remote D1. Pending `wrangler login` re-auth to deploy the latest Worker build (`pnpm cf:deploy`) and run `POST /api/admin/sync-models` against live D1.
+  - **12 active providers, 244 accounts, 245 encrypted credentials**, **731 routable entries in `GET /v1/models`** (`730` provider-prefixed `provider/<model-id>` chat models across all 12 live-verified providers + `auto:free`). Live sync fetched `1,863` models, filtered `1,133` directly-blocked/non-chat/paid-gated/proprietary models, and pruned `256` stale/blocked routes from remote D1 (`skipped: []`).
 
 ### Verification
 
 - `pnpm cf:types`, `pnpm typecheck`, `pnpm lint`, `pnpm format:check`: clean across `src/`, `tests/`, and `worker/`.
 - `pnpm test`: **14/14 test files, 139/139 tests passing** (all core/adapter/MCP/Worker suites).
+- Live Worker verified (`2026-12-02`, Version `c402054f-e9d5-4dfa-a088-d79fee33d06c`): `GET /v1/models` (731 entries), `GET /v1/models/groq/openai/gpt-oss-20b`, `POST /v1/chat/completions` (`groq/openai/gpt-oss-20b` & `xkiro/qwen/qwen3.8-max:free`), and `POST /v1/responses` (`openrouter/free`) all returned `200 OK` with matching `X-Router-Via` headers.
